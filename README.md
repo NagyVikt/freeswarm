@@ -1,0 +1,102 @@
+# freeswarm
+
+Run a swarm of headless coding agents on **free LLMs**, with a live HUD, automatic model
+health routing, and a hand-off to a real Claude worker when a free model fails.
+
+freeswarm is a thin orchestration layer on top of
+[Free Claude Code](https://github.com/Alishahryar1/free-claude-code) (FCC, a local
+Anthropic-compatible proxy to free providers) and, optionally,
+[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) (a router over dozens of free
+tiers). Claude Code or Codex CLI do the actual work; freeswarm starts them, watches them,
+and recovers them.
+
+```
+FCC swarm (free) · 4 running
+├─ ◯ svg-capacity · nemotron-ultra · ⚙ 1 · 9s
+│  ├ ✓ thinking
+│  ├ ✓ reading svgKit.ts
+│  └ ▸ waiting for model 4s · nvidia_nim ok
+└─ ◯ svg-loop · nemotron-ultra · ⚙ 1 · 9s
+   └ ▸ answering 1s · "file:"
+```
+
+## What it does
+
+- **`fcc-worker run`**: one headless worker (Claude Code, or Codex CLI with `-e codex`) on
+  the free model pool, with `read` or `write` tool access and a hard timeout.
+- **`fcc-worker swarm -f tasks.txt`**: a mixed swarm, one task per line:
+  `KIND | NAME | DIR | ACCESS | TASK`, where KIND is `free`, `codex` or `claude`. Every line
+  is validated before anything starts.
+- **Automatic recovery**: a free worker that fails, stalls for 150 s, hits a denied tool or
+  fakes tool calls is retried on another free model, then handed to a real Claude worker
+  (`-F off` disables this).
+- **`fcc-diag --auto`**: probes every candidate model with a real tool-calling task, ranks
+  them as ok, slow, limited or down, and rewrites FCC's `MODEL` and `MODEL_FALLBACKS` so
+  healthy models are tried first. Workers round-robin over the healthy set.
+- **`fcc-worker review`**: a read-only branch review (the GitGuardex BugHunter role when
+  installed) ending in `VERDICT: CLEAN|BLOCKED`.
+- **Live views**: `fcc-worker top`, a Claude Code status-line HUD (`claude-fcc-hud`), and
+  a tmux popup.
+- **Control**: `status`, `result`, `log`, `stop`, `takeover`, `msg`, `retry`, `clean`.
+
+## Install
+
+```bash
+uv tool install free-claude-code        # FCC >= 6.19
+systemctl --user enable --now fcc-server   # or run fcc-server however you like
+git clone https://github.com/NagyVikt/freeswarm && cd freeswarm
+./install.sh                            # links bin/* into ~/.local/bin
+```
+
+Put provider keys in `~/.fcc/.env` (for example `NVIDIA_NIM_API_KEY`,
+`OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`), then run `fcc-diag --auto`.
+
+### Optional: FreeLLMAPI as an extra free pool
+
+```bash
+extras/freellmapi/setup.sh          # clone, build, import FCC's keys, systemd user service on :3001
+extras/freellmapi/register-fcc.sh   # add it to FCC as a custom provider + re-route
+```
+
+FreeLLMAPI also serves several models that need no key. `fcc-diag` probes them like any
+other model and ranks them after the direct providers.
+
+### Optional: status line and tmux
+
+- Claude Code status line: point `statusLine.command` at `fcc-statusline`, or pipe your
+  existing status line input through `claude-fcc-hud`.
+- tmux: `source-file /path/to/freeswarm/extras/tmux/freeswarm.tmux.conf`
+
+## Examples
+
+```bash
+fcc-worker run -n docs -d ~/proj -a read "Summarise how auth works in src/auth"
+fcc-worker run -n fix -d ~/proj-wt -a write -t 600 "Fix the failing test in tests/test_x.py"
+
+cat > tasks.txt <<'EOF'
+free   | footer  | ~/proj-wt | write | Add a report footer component in src/report/Footer.tsx
+codex  | lint    | ~/proj-wt | read  | List lint errors under src/ and suggest fixes
+claude | hard    | ~/proj-wt | write | @brief-race-condition.md
+EOF
+fcc-worker swarm -f tasks.txt -w
+```
+
+Run writing workers in a git worktree or scratch directory, never in a primary checkout,
+and give parallel workers disjoint files. A worker reporting "done" has not proved
+anything yet: read its diff and run the tests yourself.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `bin/fcc-worker` | worker and swarm lifecycle, recovery, review, top |
+| `bin/fcc-diag` | model probes and auto-routing (`~/.fcc/diag.json` cache) |
+| `bin/fcc-bughunter` | GitGuardex BugHunter prompt and finding validator bridge |
+| `bin/fcc-serverstate` | FCC server/admission state snapshot for the HUD |
+| `bin/claude-fcc-hud`, `bin/fcc-statusline` | Claude Code status-line HUD |
+| `extras/freellmapi/` | FreeLLMAPI setup, systemd unit, FCC registration |
+| `extras/tmux/` | tmux popup binding |
+
+## License
+
+MIT

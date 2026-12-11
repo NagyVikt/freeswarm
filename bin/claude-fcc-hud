@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Claude-style status-line block for fcc-worker workers of the current session.
+
+  ● FCC swarm (ingyenes) · 2 fut
+  ├─ ◯ diag-cache · nemotron-3-ultra · 12 eszköz · 2m 10s
+  │  ⎿ ír fcc-diag
+  └─ ◉ hud · Claude átvette (elakadt) · 3 eszköz · 40s
+     ⎿ olvas claude-fcc-hud
+
+Reads the status-line JSON on stdin (session_id) and ~/.fcc/workers/<id>/
+(meta, pid, exit, out.json stream-json log) written by ~/.local/bin/fcc-worker.
+"""
+import json
+import os
+import re
+import sys
+import time
+import subprocess
+from pathlib import Path
+
+ROOT = Path(os.environ.get("FCC_WORKER_DIR", Path.home() / ".fcc/workers"))
+QUIET_WARN = 90  # seconds without a new stream event → show a stall warning
+VERBS = {"Read": "olvas", "Edit": "ír", "MultiEdit": "ír", "Write": "ír", "NotebookEdit": "ír",
+         "Bash": "futtat", "Grep": "keres", "Glob": "keres", "WebFetch": "web", "WebSearch": "web",
+         "TodoWrite": "tervez"}
+REASONS = {"timeout": "időtúllépés", "stalled": "elakadt", "thinking": "csak gondolkodott", "failed": "hiba", "review": "review-ellenőrzés", "nofree": "nincs élő ingyenes modell", "denied": "tiltott eszköz", "notools": "nem hívott eszközt", "nowrites": "nem írt fájlt", "manual": "kézi átvétel"}
+
+try:
+    session = json.load(sys.stdin).get("session_id")
+except (ValueError, AttributeError):
+    session = None
+if not isinstance(session, str) or not session:
+    sys.exit(0)
+
+
+def meta(path):
+    out = {}
+    try:
+        for line in path.read_text().splitlines():
+            k, sep, v = line.partition("=")
+            if sep:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def alive(worker):
+    if (worker / "exit").exists():
+        return False
+    try:
+        os.kill(int((worker / "pid").read_text().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+
+# ---- language: FCC_LANG, else Claude Code's "language" setting; English by default ----
+def ui_lang():
+    v = os.environ.get("FCC_LANG", "")
+    if not v:
+        for d in (os.environ.get("CLAUDE_CONFIG_DIR", ""), os.path.expanduser("~/.claude")):
+            try:
+                v = str(json.load(open(os.path.join(d, "settings.json"))).get("language", "")) if d else ""
+            except Exception:
+                v = ""
+            if v:
+                break
+    return "hu" if v.lower().startswith(("hu", "magyar")) else "en"
+
+
+LANG = ui_lang()
+EN = [  # Hungarian source text -> English (longest first)
+    ("a modell csak gondolkodott, nem válaszolt és nem hívott eszközt", "model only reasoned: no answer, no tool call"),
+    ("végrehajtja: olvas ", "reading "),
+    ("végrehajtja: web ", "fetching "),
+    (" (tiltva)", " (denied)"),
+    (" (hiba)", " (error)"),
+    ("végrehajtja: ír ", "writing "),
+    ("végrehajtja: futtat ", "running "),
+    ("végrehajtja: keres ", "searching "),
+    ("végrehajtja: tervez ", "planning "),
+    ("végrehajtja: web ", "fetching "),
+    ("régi formátum — csak a végén látszik", "old format — shown when done"),
+    ("⏳ sorban vár szabad helyre", "⏳ queued for a free slot"),
+    ("nincs élő ingyenes modell", "no live free model"),
+    ("a modell lassú/elakadt, a szolgáltató válaszolt", "model slow/stuck, provider answered"),
+    ("szolgáltató időtúllépés", "provider timeout"),
+    ("korlátoz/hibázik", "rate-limited/failing"),
+    ("túlterhelt (több worker, mint", "overloaded (more workers than"),
+    (" hely)", " slots)"),
+    ("nem jött válasz a ", "no answer from "),
+    (" felől", ""),
+    ("FCC swarm (ingyenes)", "FCC swarm (free)"),
+    ("Claude átvette", "Claude took over"),
+    ("review-ellenőrzés", "review check"),
+    ("nem hívott eszközt", "no tool calls"),
+    ("nem írt fájlt", "wrote no files"),
+    ("tiltott eszköz", "denied tool"),
+    ("kézi átvétel", "manual"),
+    ("időtúllépés", "timeout"),
+    ("elakadt", "stalled"),
+    ("csak gondolkodott", "thinking loop"),
+    ("átvétel oka: ", "takeover: "),
+    ("váltás oka (", "switched from ("),
+    ("eszközt hív: ", "calling "),
+    ("végrehajtja: ", "running "),
+    ("vár a modellre", "waiting for model"),
+    ("gondolkodik", "thinking"),
+    ("válaszol", "answering"),
+    ("befejezi", "finishing"),
+    ("újrapróba", "retry in"),
+    ("indul", "starting"),
+    ("„", "“"),
+    (" csend", " silent"),
+    ("olvas ", "read "),
+    ("ír ", "write "),
+    ("futtat ", "run "),
+    ("keres ", "search "),
+    ("tervez ", "plan "),
+    (" fut", " running"),
+    ("hiba", "failed"),
+]
+
+
+def L(hu, en):
+    return hu if LANG == "hu" else en
+
+
+STEP_PREFIX = [(hu, en) for hu, en in EN if hu.startswith(("végrehajtja: ", "eszközt hív: ", "vár a modellre",
+               "gondolkodik", "válaszol", "befejezi", "indul", "⏳", "régi formátum"))]
+
+
+def tr_step(step):
+    """Translate only the label at the start of a step (and the error tag at its end), never the
+    file names, commands or worker text that follow."""
+    if LANG == "hu":
+        return step
+    mark = ""
+    if step.startswith(("✗ ", "⊘ ")):
+        mark, step = step[:2], step[2:]
+    for hu, en in STEP_PREFIX:
+        if step.startswith(hu):
+            step = en + step[len(hu):]
+            break
+    for hu, en in ((" (tiltva)", " (denied)"), (" (hiba)", " (error)")):
+        if step.endswith(hu):
+            step = step[: -len(hu)] + en
+    return mark + step
+
+
+def tr(text):
+    if LANG == "hu" or not text:
+        return text
+    for hu, en in EN:
+        text = text.replace(hu, en)
+    return text
+
+def timer(sec):
+    h, rest = divmod(max(0, int(sec)), 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}h {m}m" if h else f"{m}m {s}s" if m else f"{s}s"
+
+
+def clean(text, n=60):
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in str(text)).split())
+    return text[:n]
+
+
+def _lines(text):
+    return len(str(text or "").splitlines()) or (1 if text else 0)
+
+
+def describe(block):
+    """describe_() that never breaks the whole HUD on a malformed tool input from a free model."""
+    try:
+        return describe_(block)
+    except Exception:
+        return "eszközt hív: " + str(block.get("name") or "?") if isinstance(block, dict) else "?"
+
+
+def describe_(block):
+    """One-line summary of a tool call: what exactly it touches, and how much."""
+    kind = block.get("type")
+    if kind == "thinking":
+        return "gondolkodik"
+    if kind == "text":
+        return "válaszol"
+    if kind != "tool_use":
+        return None
+    name = block.get("name", "?")
+    a = block.get("input") or {}
+    verb = VERBS.get(name, name.lower())
+    path = a.get("file_path") or a.get("notebook_path") or ""
+    base = (os.path.basename(str(path).rstrip("/")) or str(path)) if path else ""
+    if name == "Read":
+        off, lim = a.get("offset"), a.get("limit")
+        rng = f":{off}-{int(off) + int(lim)}" if off and lim else (f":{off}-" if off else "")
+        return f"{verb} {base}{rng}"
+    if name == "Edit":
+        plus, minus = _lines(a.get("new_string")), _lines(a.get("old_string"))
+        return f"{verb} {base} (+{plus} −{minus})" if plus or minus else f"{verb} {base}"
+    if name == "MultiEdit":
+        eds = a.get("edits") or []
+        plus = sum(_lines(e.get("new_string")) for e in eds)
+        minus = sum(_lines(e.get("old_string")) for e in eds)
+        return f"{verb} {base} ({len(eds)}× +{plus} −{minus})"
+    if name == "Write":
+        return f"{verb} {base} (+{_lines(a.get('content'))})"
+    if name == "NotebookEdit":
+        return f"{verb} {base}"
+    if name == "Bash":
+        return f"{verb} {clean(a.get('command', ''), 56)}"
+    if name == "Grep":
+        where = a.get("path") or a.get("glob") or ""
+        where = (" · " + clean(os.path.basename(str(where).rstrip('/')) or str(where), 24)) if where else ""
+        return f'{verb} "{clean(a.get("pattern", ""), 32)}"{where}'
+    if name == "Glob":
+        return f"{verb} {clean(a.get('pattern', ''), 40)}"
+    if name == "WebFetch":
+        m = re.match(r"https?://([^/]+)", str(a.get("url", "")))
+        return f"{verb} {m.group(1) if m else clean(a.get('url', ''), 40)}"
+    if name == "WebSearch":
+        return f'{verb} "{clean(a.get("query", ""), 40)}"'
+    if name == "TodoWrite":
+        todos = a.get("todos") or []
+        cur = next((t for t in todos if t.get("status") == "in_progress"), None)
+        done = sum(1 for t in todos if t.get("status") == "completed")
+        label = clean((cur or {}).get("activeForm") or (cur or {}).get("content") or "", 40)
+        return f"{verb} {done}/{len(todos)}" + (f" · {label}" if label else "")
+    target = path or a.get("pattern") or a.get("command") or ""
+    return f"{verb} {clean(str(target), 40)}".strip()
+
+
+TAIL = 256 << 10
+TARGET_RE = re.compile(r'"(file_path|path|command|pattern)"\s*:\s*"((?:[^"\\]|\\.)*)')
+
+
+def partial_target(buf):
+    m = TARGET_RE.search(buf)
+    if not m:
+        return ""
+    key, val = m.group(1), m.group(2).replace("\\n", " ").replace('\\"', '"').replace("\\\\", "\\")
+    if key in ("file_path", "path"):
+        return os.path.basename(val.rstrip("/")) or val
+    return clean(val, 40)
+
+
+DELTA_TAIL = 64 * 1024  # only json-parse delta lines within last 64 KiB
+
+
+def _delta_texts(log, st):
+    """Return (thinking_text, text_text) tails from delta events in last DELTA_TAIL bytes."""
+    try:
+        size = st.st_size
+        with log.open("rb") as fh:
+            fh.seek(max(0, size - DELTA_TAIL))
+            chunk = fh.read()
+    except OSError:
+        return "", ""
+    think = ""
+    text = ""
+    for raw in chunk.split(b"\n"):
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        e = ev.get("event")
+        if not isinstance(e, dict):
+            continue
+        d = e.get("delta")
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "thinking_delta":
+            think = d.get("thinking", "") or ""
+        elif d.get("type") == "text_delta":
+            text = d.get("text", "") or ""
+    return think, text
+
+
+def activity(log, model=None):
+    """(steps, tool-use count, seconds since last event, thinking tail, text tail) from a stream-json log tail."""
+    try:
+        st = log.stat()
+        quiet = time.time() - st.st_mtime
+        with log.open("rb") as fh:
+            whole = fh.read() if st.st_size <= 4 << 20 else b""
+            if not whole:
+                fh.seek(max(0, st.st_size - TAIL))
+                data = fh.read()
+                data = data.split(b"\n", 1)[1] if st.st_size > TAIL and b"\n" in data else data
+            else:
+                data = whole[-TAIL:]
+                if len(whole) > TAIL and b"\n" in data:
+                    data = data.split(b"\n", 1)[1]
+    except OSError:
+        return ["indul"], 0, 0.0, "", ""
+    tools = 0
+    if whole:
+        for raw in whole.splitlines():
+            if b'"tool_use"' in raw and b"content_block_start" in raw:
+                tools += 1
+    lines = whole.splitlines() if whole else data.splitlines()
+    steps = []
+
+    def push(label):
+        # history keeps actions only: a finished "waiting" step is dropped, and the live
+        # "calling X" line is replaced by the executed step for the same call
+        if steps and steps[-1] == label:
+            return
+        if steps and steps[-1] == "vár a modellre":
+            steps.pop()
+        if label.startswith("végrehajtja: ") and steps and steps[-1].startswith("eszközt hív: "):
+            steps.pop()
+        steps.append(label)
+
+    buf, name, delta = "", "", ""
+    for raw in lines:
+        if whole:
+            if b"thinking_delta" in raw:
+                delta = "gondolkodik"
+                continue
+            if b"text_delta" in raw:
+                delta = "válaszol"
+                continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        etype = ev.get("type")
+        if etype == "stream_event":
+            e = ev.get("event")
+            if not isinstance(e, dict):
+                continue
+            et = e.get("type")
+            if et == "content_block_start":
+                cb = e.get("content_block") or {}
+                kind = cb.get("type")
+                if kind == "thinking":
+                    push("gondolkodik")
+                elif kind == "text":
+                    push("válaszol")
+                elif kind == "tool_use":
+                    name, buf = str(cb.get("name", "?")), ""
+                    push(f"eszközt hív: {name}")
+            elif et == "content_block_delta":
+                d = e.get("delta") or {}
+                if d.get("type") == "input_json_delta" and name and steps and steps[-1].startswith("eszközt hív: "):
+                    buf += d.get("partial_json") or ""
+                    tgt = partial_target(buf)
+                    if tgt:
+                        steps[-1] = f"eszközt hív: {name} {tgt}"
+        elif etype == "assistant":
+            blocks = (ev.get("message") or {}).get("content") or []
+            if blocks and isinstance(blocks[-1], dict) and blocks[-1].get("type") == "tool_use":
+                push("végrehajtja: " + (describe(blocks[-1]) or "?"))
+        elif etype == "user":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error"):
+                    body = b.get("content")
+                    body = " ".join(x.get("text", "") for x in body if isinstance(x, dict)) if isinstance(body, list) else str(body or "")
+                    m = re.search(r"[Ee]xit code (\d+)", body)
+                    denied = re.search(r"requested permissions? to use|haven't granted|not in the allowed tools|requires approval"
+                                       r"|No such tool available|is not among the tools", body, re.I)
+                    why = f" (exit {m.group(1)})" if m else (" (tiltva)" if denied else " (hiba)")
+                    # A denied call is the allow list working, not a failure: shown as a quiet ⊘.
+                    mark = "⊘ " if denied and not m else "✗ "
+                    for i in range(len(steps) - 1, -1, -1):
+                        if steps[i].startswith("végrehajtja: "):
+                            steps[i] = mark + steps[i] + why
+                            break
+            push("vár a modellre")
+        elif etype in ("item.started", "item.completed"):  # fcc-worker -e codex (codex exec --json)
+            it = ev.get("item") or {}
+            kind, done = it.get("type"), etype == "item.completed"
+            if kind == "command_execution":
+                cmd = re.sub(r"^\S*bash -lc '?(.*?)'?$", r"\1", str(it.get("command", "")), flags=re.S)
+                if not done:
+                    push("végrehajtja: " + clean(cmd, 50))
+                else:
+                    tools += 1
+                    code = it.get("exit_code")
+                    if isinstance(code, int) and code != 0:
+                        for i in range(len(steps) - 1, -1, -1):
+                            if steps[i].startswith("végrehajtja: "):
+                                steps[i] = f"✗ {steps[i]} (exit {code})"
+                                break
+                    push("vár a modellre")
+            elif kind == "file_change" and done:
+                tools += 1
+                files = [Path(str(c.get("path", ""))).name for c in it.get("changes") or []]
+                push("végrehajtja: Edit " + clean(", ".join(f for f in files if f) or "?", 50))
+                push("vár a modellre")
+            elif kind == "mcp_tool_call":
+                if done:
+                    tools += 1
+                push(f"végrehajtja: {it.get('tool') or 'MCP'}")
+            elif kind == "reasoning":
+                push("gondolkodik")
+            elif kind == "agent_message" and done:
+                push("válaszol")
+        elif etype in ("turn.started",):
+            push("vár a modellre")
+        elif etype in ("result", "turn.completed"):
+            push("befejezi")
+    think, text = "", ""
+    if steps:
+        last = steps[-1]
+        if last == "gondolkodik":
+            think = _delta_texts(log, st)[0]
+        elif last == "válaszol":
+            text = _delta_texts(log, st)[1]
+    if not steps and delta:
+        steps.append(delta)
+    return steps or ["indul"], tools, quiet, think, text
+
+
+SERVERSTATE_PATH = Path.home() / ".fcc" / "serverstate.json"
+SERVERSTATE_BIN = Path.home() / ".local/bin" / "fcc-serverstate"
+SERVERSTATE_REFRESH = 3.0  # refresh if older than this (seconds)
+
+
+def server_state(model):
+    """Return provider state string for the given model (part before first '/'), or ''."""
+    if not model:
+        return ""
+    provider = model.split("/", 1)[0]
+    state = None
+    try:
+        st = SERVERSTATE_PATH.stat()
+        if time.time() - st.st_mtime <= SERVERSTATE_REFRESH:
+            state = json.loads(SERVERSTATE_PATH.read_text())
+    except (OSError, ValueError):
+        state = None
+    if state is None:
+        if SERVERSTATE_BIN.is_file() and os.access(SERVERSTATE_BIN, os.X_OK):
+            try:
+                out = subprocess.run([str(SERVERSTATE_BIN)], capture_output=True, text=True, timeout=1)
+                if out.returncode == 0:
+                    try:
+                        state = json.loads(out.stdout)
+                    except ValueError:
+                        state = None
+            except (OSError, subprocess.TimeoutExpired):
+                state = None
+        if state is None:
+            return ""
+        try:
+            SERVERSTATE_PATH.write_text(json.dumps(state))
+        except OSError:
+            pass
+    if not isinstance(state, dict):
+        return ""
+    entry = (state.get("providers") or {}).get(provider)
+    if not isinstance(entry, dict):
+        return ""
+    last = str(entry.get("last") or "")
+    status = "ok" if last.startswith("2") else last or "?"
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)s", str(entry.get("retry") or ""))
+    if m:
+        return f"{provider} {status} → {L('újrapróba', 'retry in')} {float(m.group(1)):.1f}s"
+    return f"{provider} {status}"
+
+
+ALIASES = {"nemotron-3-ultra-550b-a55b": "nemotron-ultra", "nemotron-3.5-super-vl": "nemotron-3.5",
+           "gpt-oss-120b": "gpt-oss", "kimi-k3.1-pro": "kimi-k3.1", "step-5-preview": "step-5",
+           "gemma-4-31b": "gemma-4", "gemma-4-31b-it": "gemma-4"}
+
+
+def alias(model):
+    if not model:
+        return "—"
+    base = re.sub(r":free$", "", model.rsplit("/", 1)[-1])
+    return ALIASES.get(base, base[:16])
+
+
+def diag_label(info):
+    d = info.get("stall_diag", "")
+    if not d:
+        return ""
+    if info.get("phase") == "claude":
+        return "átvétel oka: " + d
+    if info.get("switched_from"):
+        return f"váltás oka ({alias(info['switched_from'].split(' ')[0])}): " + d
+    return d
+
+
+rows = []
+if ROOT.is_dir():
+    for worker in sorted(ROOT.iterdir()):
+        info = meta(worker / "meta")
+        if (info.get("session") != session and not os.environ.get("FCC_HUD_ALL")) or not (os.environ.get("FCC_HUD_FORCE_ALIVE") or alive(worker)):
+            continue
+        started = int(info["started"]) if info.get("started", "").isdigit() else int(time.time())
+        model_raw = info.get("model", "")
+        model = alias(model_raw)
+        phase = info.get("phase", "fcc")
+        if phase == "claude":
+            why = info.get("takeover_reason", "")
+            model = (L(f"Claude átvette ({REASONS.get(why, why)})", f"Claude took over ({tr(REASONS.get(why, why))})") if why
+                     else f"Claude · {os.environ.get('FCC_CLAUDE_MODEL', 'sonnet')}")
+        elif info.get("engine") == "codex":
+            model = f"Codex · {model}" if model else "Codex"
+        think = text = ""
+        if (worker / "queued").exists():
+            try: since = time.time() - float((worker / "queued").read_text().strip())
+            except ValueError: since = 0.0
+            act, tools, quiet = [f"⏳ sorban vár szabad helyre ({timer(since)})"], 0, 0.0
+        elif "kind" not in info:  # launched by an older fcc-worker: plain JSON, no live events
+            act, tools, quiet = ["régi formátum — csak a végén látszik"], "?", 0.0
+        else:
+            act, tools, quiet, think, text = activity(worker / "out.json", model_raw)
+        sent = ""
+        try:
+            lines = [l.strip() for l in (worker / "inbox.sent").read_text(errors="replace").splitlines() if l.strip()]
+            sent = lines[-1] if lines else ""
+        except OSError:
+            pass
+        rows.append((info.get("name") or worker.name, model, phase, act, tools, quiet,
+                     time.time() - started, diag_label(info), think, text, model_raw, sent))
+
+if not rows:
+    sys.exit(0)
+
+columns = os.environ.get("COLUMNS", "")
+width = max(30, int(columns) - 4) if re.fullmatch(r"[0-9]{1,5}", columns) else 100
+color = "NO_COLOR" not in os.environ
+
+
+def paint(value, style):
+    return f"\033[{style}m{value}\033[0m" if color and value else value
+
+
+def fit(value, n):
+    return value if len(value) <= n else value[: max(0, n - 1)] + "…"
+
+
+def format_delta(text, n=40):
+    """Format delta text for display: last n chars, newlines→spaces, wrapped in „…“."""
+    if not text:
+        return ""
+    text = text.replace("\n", " ").replace("\r", " ")
+    text = " ".join(text.split())
+    if len(text) > n:
+        text = "…" + text[-n:]
+    return L(f'„{text}”', f'“{text}”')
+
+
+def enhance_step(step, quiet, think, text, model):
+    """Append delta tail or server state to the current step (step is already translated)."""
+    step_hu = {tr_step(k): k for k in ("gondolkodik", "válaszol", "vár a modellre", "befejezi")}.get(step, step)
+    if step_hu == "gondolkodik" and think:
+        return f"{step} {int(quiet)}s · {format_delta(think)}"
+    if step_hu == "válaszol" and text:
+        return f"{step} {int(quiet)}s · {format_delta(text)}"
+    if step_hu == "vár a modellre":
+        prov = server_state(model)
+        if prov:
+            return f"{step} {int(quiet)}s · {prov}"
+    if step_hu == "befejezi" or step.startswith("⏳"):
+        return step
+    return f"{step} {int(quiet)}s"
+
+
+print(paint("●", "35") + " " + paint(L(f"FCC swarm (ingyenes) · {len(rows)} fut", f"FCC swarm (free) · {len(rows)} running"), "1;35"))
+for i, (name, model, phase, act, tools, quiet, elapsed, diag, think, text, model_raw, sent) in enumerate(rows):
+    last = i == len(rows) - 1
+    branch, stem = ("└─", "   ") if last else ("├─", "│  ")
+    dot = paint("◉", "33") if phase == "claude" else paint("◯", "35")
+    mtxt, ttxt = model, timer(elapsed)
+    fixed = len(f"{branch} X {'' } · {mtxt} · ⚙ {tools} · {ttxt}")
+    shown_name = fit(name, max(4, width - fixed))
+    head = (f"{branch} {dot} {paint(shown_name, '1;35' if phase != 'claude' else '1;33')}"
+            f" {paint('·', '2')} {paint(mtxt, '1;36' if phase != 'claude' else '1;33')}"
+            f" {paint('·', '2')} {paint('⚙ ' + str(tools), '1')} {paint('·', '2')} {paint(ttxt, '33')}")
+    try:
+        nsteps = max(1, int(os.environ.get("FCC_HUD_STEPS", "4")))
+    except ValueError:
+        nsteps = 4
+    raw = act[-nsteps:]
+    shown = [tr_step(x) for x in raw]
+    # A failed call the worker moved past (a later call ran) is shown as recovered, not as a failure.
+    recovered = {j for j, x in enumerate(raw) if x.startswith("✗ ")
+                 and any(y.startswith("végrehajtja: ") for y in raw[j + 1:])}
+    print(head)
+    if sent:
+        print(paint(stem + "✉ " + L("üzenet: ", "msg: ") + fit(sent, 40), '2'))
+    if diag:
+        print(paint(stem, '2') + paint('⚕ ' + fit(tr(diag), max(10, width - 12)), '33'))
+    for j, step in enumerate(shown):
+        cur = j == len(shown) - 1
+        lead = paint(stem, "2") + (paint("⎿", "2") + " " if j == 0 else "  ")
+        room = width - 5  # stem(3) + "⎿ "/indent(2)
+        if cur:
+            text = enhance_step(step, quiet, think, text, model_raw if phase != "claude" else "")
+            warn = warn_plain = ""
+            if quiet >= QUIET_WARN and step != tr_step("befejezi"):
+                silent = L(" csend", " silent")
+                warn_plain = "  ⚠ " + timer(quiet) + silent
+                warn = "  " + paint("⚠ " + timer(quiet) + silent, "33")
+            text = fit(text, max(10, room - 2 - len(warn_plain)))
+            print(f"{lead}{paint('▸ ', '1;35')}{paint(text, '1;35')}{warn}")
+        else:
+            if step.startswith("✗ ") and j in recovered:
+                print(f"{lead}{paint('↻', '33')} {paint(fit(step[2:], max(10, room - 2)), '33')}")
+            elif step.startswith("✗ "):
+                print(f"{lead}{paint('✗', '31')} {paint(fit(step[2:], max(10, room - 2)), '31')}")
+            elif step.startswith("⊘ "):
+                print(f"{lead}{paint('⊘', '2')} {paint(fit(step[2:], max(10, room - 2)), '2')}")
+            else:
+                print(f"{lead}{paint('✓', '32')} {fit(step, max(10, room - 2))}")

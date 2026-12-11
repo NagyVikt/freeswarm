@@ -1,0 +1,974 @@
+#!/usr/bin/env bash
+# fcc-worker — run one headless Claude Code worker on the free FCC models
+# (Kimi K3.1 Pro + cross-provider fallbacks, configured in ~/.fcc/.env).
+#
+#   fcc-worker run  -d DIR [-a TOOLS] [-t SECONDS] [-n NAME] [-m MODEL|claude] [-F off] "task prompt"
+#                                # -m claude: real Claude worker; failed/stalled free workers are
+#                                # handed to Claude automatically unless -F off
+#                                # -e codex: free attempts run Codex CLI (fcc-codex exec) instead of
+#                                # Claude Code; same routing, retries and Claude takeover. No `msg`.
+#   fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait]
+#                                # mixed swarm, one task per line: KIND | NAME | DIR | ACCESS | TASK
+#                                # KIND free|codex|claude, ACCESS read|write|tool list, TASK text or @file
+#                                # (all lines are checked before any worker starts; prints KIND NAME ID)
+#   fcc-worker review -d DIR [-b BASE] [-f FOCUS] [-t SECONDS] [-x EXTRA_DIR] [-r bughunter|classic]
+#                                # read-only review of DIR's branch vs BASE (origin/main)
+#                                # -r auto (default): bughunter when gitguardex is installed and no -f/-x, else classic
+#                                # -r bughunter: GitGuardex BugHunter role — prompt and
+#                                #   finding validator from gitguardex's bug-hunter.js (fcc-bughunter);
+#                                #   CLEAN only when no anchored finding, like the gx --gate-review gate
+#                                # -r classic: the older tool-using review prompt
+#   fcc-worker diag [--auto]     # health/load/model probes; --auto routes best healthy model first
+#   fcc-worker status            # all workers: running / done / failed
+#   fcc-worker result ID         # final result text of one worker
+#   fcc-worker log ID            # raw stderr/stdout of one worker
+#   fcc-worker top               # live view of every worker (all sessions), Ctrl-C quits
+#   fcc-worker stop ID|all       # stop worker(s) — no Claude takeover
+#   fcc-worker takeover ID|all   # hand running free worker(s) to Claude now
+#   fcc-worker msg ID|all "text"  # send a message to a running worker
+#   fcc-worker retry ID [-m M]   # re-run a finished worker's task (optionally on model M / claude)
+#   fcc-worker clean [--days N]  # delete finished workers older than N days (default 1)
+#
+# -a  allowed tools: "read" (default: Read,Glob,Grep), "write" (Read,Glob,Grep,Edit,Write,Bash)
+#     or an explicit comma list.
+#     Example for edits: -a "Read,Glob,Grep,Edit,Write,Bash(npm test:*)"
+# -t  hard timeout in seconds (default 900).
+# Read-only shell commands a "read" worker may run (grep/find loops, git history, counts).
+READ_BASH="Bash(grep:*),Bash(rg:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(uniq:*),Bash(cut:*),Bash(awk:*),Bash(sed -n:*),Bash(tree:*),Bash(stat:*),Bash(file:*),Bash(diff:*),Bash(jq:*),Bash(for:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*),Bash(git grep:*),Bash(git blame:*),Bash(git ls-files:*)"
+# A review reads, queries git and syntax-checks. Left out because they can write or run commands:
+# find (-delete), awk (system), sed (w/e), sort (-o), uniq/tree -o/file -C (write), rg (--pre),
+# git grep (-O), git branch (-D).
+# bash -n / py_compile / node --check only parse. Known gap, kept from before: git diff/log/show
+# accept --output=<file>; Claude Code's prefix rules cannot forbid one flag.
+REVIEW_BASH="Bash(grep:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(cut:*),Bash(stat:*),Bash(diff:*),Bash(jq:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*),Bash(git blame:*),Bash(git ls-files:*),Bash(git merge-base:*),Bash(git rev-parse:*),Bash(bash -n:*),Bash(sh -n:*),Bash(shellcheck:*),Bash(python3 -B -m py_compile:*),Bash(node --check:*)"
+# Workers never get --dangerously-skip-permissions: anything not in -a is denied.
+set -euo pipefail
+
+ROOT="${FCC_WORKER_DIR:-$HOME/.fcc/workers}"
+mkdir -p "$ROOT"
+
+die() { printf 'fcc-worker: %s\n' "$*" >&2; exit 2; }
+
+cmd_run() {
+  local OPTIND=1 dir="" allow="Read,Glob,Grep" timeout=900 name="w" model_override=""
+  local takeover=on kind=task adddir="" engine=claude prompt_file="" diff_file="" role=""
+  while getopts "d:a:t:n:m:F:k:x:e:P:D:R:" opt; do
+    case $opt in
+      d) dir=$OPTARG ;; a) allow=$OPTARG ;; t) timeout=$OPTARG ;; n) name=$OPTARG ;; m) model_override=$OPTARG ;;
+      F) takeover=$OPTARG ;; k) kind=$OPTARG ;; x) adddir=$OPTARG ;; e) engine=$OPTARG ;;
+      P) prompt_file=$OPTARG ;; D) diff_file=$OPTARG ;; R) role=$OPTARG ;;   # internal (review roles)
+      *) die "bad option" ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  case "$allow" in
+    read) allow="Read,Glob,Grep,Bash,WebFetch,WebSearch,TodoWrite" ;;   # full shell (tests, builds, any CLI); told not to edit
+    write|full) allow="Read,Glob,Grep,Edit,MultiEdit,Write,NotebookEdit,Bash,WebFetch,WebSearch,TodoWrite" ;;
+  esac
+  local prompt="${1:-}"
+  [ -n "$prompt_file" ] && prompt=$(cat "$prompt_file")   # large prompts (a whole diff) stay off argv
+  case "$engine" in claude|codex) ;; *) die "-e must be claude or codex" ;; esac
+  [ "$engine" = codex ] && { command -v fcc-codex >/dev/null || die "fcc-codex not found (free-claude-code)"; }
+  [ -n "$dir" ] && [ -d "$dir" ] || die "-d DIR must be an existing directory"
+  [ -n "$prompt" ] || die "missing task prompt"
+  systemctl --user is-active --quiet fcc-server || die "fcc-server is not running (systemctl --user start fcc-server)"
+  # FCC silently routes an unknown model to its default: reject a pinned -m it does not list.
+  if [ -n "$model_override" ] && [ "$model_override" != claude ]; then
+    local known; known=$(python3 - "${FCC_URL:-http://127.0.0.1:8082}" "$model_override" <<'PY' 2>/dev/null
+import json, sys, urllib.request
+base, want = sys.argv[1].rstrip("/"), sys.argv[2]
+names = set()
+for view in ("", "?view=responses"):
+    for m in json.load(urllib.request.urlopen(base + "/v1/models" + view, timeout=5)).get("data") or []:
+        names.update(str(m.get(k)) for k in ("id", "provider_model_ref") if m.get(k))
+print("yes" if want in names else "no")
+PY
+)
+    [ "$known" = no ] && die "unknown model '$model_override' — FCC would silently use its default (list: fcc-worker diag)"
+  fi
+
+  local id; id="$(date +%m%d-%H%M%S)-${name}-$$"
+  local w="$ROOT/$id"; mkdir -p "$w"
+  printf '%s\n' "$prompt" > "$w/prompt.txt"
+  [ -n "$diff_file" ] && cp "$diff_file" "$w/diff.patch"
+
+  # Refresh model health first if the cache is missing or older than 15 min
+  # (only on launch; flock stops parallel launches from probing at once).
+  local cache_file="${FCC_DIAG_CACHE:-$HOME/.fcc/diag.json}"
+  if [ "$model_override" != claude ] && { [ ! -f "$cache_file" ] || [ $(( $(date +%s) - $(stat -c %Y "$cache_file") )) -gt 900 ]; }; then
+    # Non-blocking: a foreground probe took 75-90 s and the caller got killed mid-probe
+    # (lost worker, 2026-12-08). Route on the stale cache now; the refresh lands for the next launch.
+    setsid -f flock -n "$HOME/.fcc/diag.lock" env NO_COLOR=1 "$HOME/.local/bin/fcc-diag" --auto </dev/null >/dev/null 2>&1 || true
+  fi
+
+  # Determine model: -m override > healthy cache round-robin > empty
+  local model=""
+  if [ -n "$model_override" ]; then
+    model="$model_override"
+  else
+    local cands running=0 w2
+    cands=$(candidates)
+    if [ -n "$cands" ]; then
+      for w2 in "$ROOT"/*/; do is_running "${w2%/}" && running=$((running + 1)); done
+      local arr=($cands)
+      # round-robin over the ok models only; limited ones join when nothing ok is left
+      local okn; okn=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for m in sys.argv[2:] if d["states"][m]["state"]=="ok"))' "${FCC_DIAG_CACHE:-$HOME/.fcc/diag.json}" "${arr[@]}" 2>/dev/null || echo 0)
+      [ "${okn:-0}" -ge 2 ] && arr=("${arr[@]:0:$okn}")
+      model="${arr[$((running % ${#arr[@]}))]}"
+    fi
+  fi
+
+  printf 'dir=%s\nallow=%s\ntimeout=%s\nstarted=%s\nsession=%s\nname=%s\nmodel=%s\n' "$dir" "$allow" "$timeout" \
+    "$(date +%s)" "${CLAUDE_CODE_SESSION_ID:-}" "$name" "$model" > "$w/meta"
+  [ -n "$model_override" ] && [ "$model_override" != claude ] && echo "pinned=1" >> "$w/meta"
+  printf 'takeover=%s\nkind=%s\nadddir=%s\nengine=%s\n' "$takeover" "$kind" "$adddir" "$engine" >> "$w/meta"
+  [ -n "$role" ] && meta_set "$w" role "$role"
+
+  # Own systemd scope (own cgroup): setsid alone leaves the worker in the caller's cgroup,
+  # so a killed/timed-out caller took it down with it (lost worker, 2026-12-08).
+  if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet --collect true >/dev/null 2>&1; then
+    setsid -f systemd-run --user --scope --quiet --collect --unit="fcc-worker-${id//[^A-Za-z0-9_.-]/_}" "$0" _exec "$w" </dev/null >/dev/null 2>&1
+  else
+    setsid -f "$0" _exec "$w" </dev/null >/dev/null 2>&1
+  fi
+  printf '%s\n' "$id"
+}
+
+# Internal: runs detached (setsid) so the worker survives the caller's shell.
+cmd_exec() {
+  local w=$1 dir allow timeout model takeover kind adddir
+  dir=$(meta_get "$w" dir); allow=$(meta_get "$w" allow); timeout=$(meta_get "$w" timeout)
+  model=$(meta_get "$w" model); takeover=$(meta_get "$w" takeover); kind=$(meta_get "$w" kind)
+  adddir=$(meta_get "$w" adddir)
+  echo $$ > "$w/pid"
+  trap 'rm -f "$w/active" "$w/queued"; tmux_update' EXIT
+  tmux_update
+  cd "$dir"
+  set +e
+  local lane=fcc reason=""
+  [ "$model" = claude ] && lane=claude
+  if [ "$lane" = fcc ] && [ "$takeover" != off ] && free_all_down; then
+    lane=claude; meta_set "$w" takeover_reason nofree
+  fi
+  if [ "$lane" = fcc ] && ! claim_slot "$w"; then echo 130 > "$w/exit"; return; fi
+  model=$(meta_get "$w" model)
+  if [ "$lane" = fcc ] && [ -f "$w/ctl.takeover" ]; then  # taken over while queued
+    rm -f "$w/ctl.takeover" "$w/active"; lane=claude; meta_set "$w" phase claude; meta_set "$w" takeover_reason manual
+  fi
+  [ "$lane" = claude ] && meta_set "$w" phase claude
+  run_attempt "$w" "$lane" "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+  [ "$lane" = fcc ] && case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) stall_diag "$w" "$reason" ;; esac
+  # Another free model first (FCC_FREE_RETRIES, default 1; not for a pinned -m model), then Claude.
+  local tries=${FCC_FREE_RETRIES:-1} used="$model" next
+  [[ "$tries" =~ ^[0-9]+$ ]] || tries=1
+  [ "$(meta_get "$w" pinned)" = 1 ] && tries=0
+  while [ "$lane" = fcc ] && [ "$tries" -gt 0 ] && [ "$takeover" != off ] &&
+        case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) true ;; *) false ;; esac; do
+    tries=$((tries - 1))
+    next=$(candidates $used | awk '{print $1}')
+    [ -n "$next" ] || break
+    mv -f "$w/out.json" "$w/fcc.json" 2>/dev/null
+    handoff "$w" "$reason" > "$w/handoff.txt"
+    meta_set "$w" switched_from "$(meta_get "$w" model) ($reason)"
+    meta_set "$w" model "$next"; used="$used $next"
+    rm -f "$w/active"
+    claim_slot "$w" || { reason=stopped; break; }      # the new provider may be full too
+    if [ -f "$w/ctl.takeover" ]; then                 # taken over while queued for the retry
+      rm -f "$w/ctl.takeover" "$w/active"; reason=manual; meta_set "$w" takeover_reason manual; break
+    fi
+    model=$(meta_get "$w" model)
+    run_attempt "$w" fcc "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+    case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) stall_diag "$w" "$reason" ;; esac
+  done
+  # Review: a BLOCKED (or verdict-less) free review is confirmed by Claude — after any retry.
+  if [ "$lane" = fcc ] && [ -z "$reason" ] && [ "$kind" = review ] && ! review_clean "$w"; then
+    reason=review
+  fi
+  if [ "$lane" = fcc ] && [ -n "$reason" ] && [ "$reason" != stopped ] && [ "$takeover" != off ]; then
+    rm -f "$w/active"
+    mv -f "$w/out.json" "$w/fcc.json" 2>/dev/null
+    meta_set "$w" phase claude
+    meta_set "$w" takeover_reason "$reason"
+    handoff "$w" "$reason" > "$w/handoff.txt"
+    run_attempt "$w" claude "$timeout" "" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+  fi
+  case "$reason" in
+    "") echo 0 > "$w/exit" ;;
+    timeout) echo 124 > "$w/exit" ;;
+    stalled|thinking) echo 125 > "$w/exit" ;;
+    denied) echo 126 > "$w/exit" ;;
+    stopped) echo 130 > "$w/exit" ;;
+    *) [ "${ATTEMPT_CODE:-1}" -ne 0 ] && echo "$ATTEMPT_CODE" > "$w/exit" || echo 1 > "$w/exit" ;;
+  esac
+}
+
+# True when the final result of a review carries "VERDICT: CLEAN" (tool output is ignored).
+# BugHunter role: the verdict comes from gitguardex's validator, never from the model's own claim.
+review_clean() {
+  case "$(meta_get "$1" role)" in
+    bughunter) fcc-bughunter verdict "$1/diff.patch" "$1/out.json" >/dev/null 2>&1; return ;;
+    bughunter-truncated) fcc-bughunter verdict "$1/diff.patch" "$1/out.json" --truncated >/dev/null 2>&1; return ;;
+  esac
+  grep -a '"type":"result"' "$1/out.json" 2>/dev/null | tail -1 | grep -q 'VERDICT: CLEAN'
+}
+
+# stdin text → one stream-json user message line on stdout.
+json_user_msg() {
+  python3 -c 'import json,sys; print(json.dumps({"type":"user","message":{"role":"user","content":sys.stdin.read()}}))'
+}
+
+# One supervised run. Sets ATTEMPT_REASON ("" ok | timeout | stalled | thinking | failed) and ATTEMPT_CODE.
+# thinking: a free model streamed only reasoning for FCC_THINK_STALL s (default 180, 0 = off) — no
+# text, no tool call. The output keeps growing, so the mtime stall check alone never fires.
+# Kills the whole process group on timeout, or when out.json gets no new event for
+# FCC_STALL seconds (default 150) — a stuck free model is handed to Claude instead of waiting.
+run_attempt() {
+  local w=$1 lane=$2 timeout=$3 model=$4 allow=$5 adddir=$6
+  local stall=${FCC_STALL:-150} preamble
+  preamble="You are a headless worker. Do exactly the task below inside $(pwd) and nothing else. \
+Do not spawn agents, subagents, workflows or other workers. Do not commit or push. \
+$( [ "${allow#*Edit}" = "$allow" ] && echo "This is a read-only task: you may run any command (tests, builds, pnpm, git log …) but do not modify files. " )\
+Your allowed tools are: $allow. If a call is denied, do NOT stop: do the same with an allowed tool \
+(Grep/Glob/Read instead of shell loops) and continue; mention it in the report. \
+(no shell redirection to write files unless Bash is allowed — use Write to create files, Edit to change them). \
+End with a short report: files changed, commands run, what is verified, what is not."
+  IFS=',' read -r -a tools <<< "$allow"
+  local extra=()
+  [ -n "$model" ] && [ "$lane" = fcc ] && extra+=(--model "$model")
+  [ "$lane" = claude ] && extra+=(--model "${FCC_CLAUDE_MODEL:-sonnet}")
+  [ -n "$adddir" ] && extra+=(--add-dir "$adddir")
+  # Real binary, not the cue shim (the shim rebuilds its runtime on every start).
+  local bin=${FCC_CLAUDE_BIN:-$HOME/.local/bin/claude}
+  local lane_env=(env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN)
+  local lane_args=(--strict-mcp-config)
+  if [ "$lane" = fcc ]; then
+    # --bare: no CLAUDE.md / hooks / plugins / MCP — a ~20k-token smaller prompt for the
+    # free models. FCC has no proxy auth, so any API key works.
+    lane_env+=(ANTHROPIC_BASE_URL="${FCC_URL:-http://127.0.0.1:8082}" ANTHROPIC_API_KEY=fcc-local
+               DISABLE_AUTOUPDATER=1 DISABLE_ERROR_REPORTING=1 CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1)
+    lane_args+=(--bare)
+  fi
+  : > "$w/out.json"
+  local task; task=$(cat "$w/prompt.txt")
+  [ -s "$w/handoff.txt" ] && task="$task
+
+$(cat "$w/handoff.txt")"
+  [ -f "$w/start.mark" ] || touch "$w/start.mark"   # first attempt: later retries count earlier writes too
+  local child start now last fd7 codex=0
+  if [ "$lane" = fcc ] && [ "$(meta_get "$w" engine)" = codex ]; then
+    # Codex CLI on the free models. Lean CODEX_HOME = Codex's --bare: no AGENTS.md, skills, MCP,
+    # plugins or hooks (with ~/.codex the free model stalled after its first tool call).
+    # No CLAUDE_CODE_SESSION_ID: claude-fcc-hud shows this worker, claude-codex-hud must not too.
+    codex=1; stall=${FCC_CODEX_STALL:-300}   # --json emits per item, not per token
+    local home=${FCC_CODEX_HOME:-$HOME/.fcc/codex-home} sb=read-only cdir
+    mkdir -p "$home"; [ -f "$home/config.toml" ] || echo '# lean home for fcc-worker -e codex' > "$home/config.toml"
+    { [ "${allow#*Edit}" != "$allow" ] || [ "${allow#*Write}" != "$allow" ]; } && sb=workspace-write
+    cdir=$(type -ap codex | grep -v '/cue/shims/' | head -1); cdir=${cdir%/*}   # real binary, not the cue shim
+    local cx=(exec --json --skip-git-repo-check --color never -C "$PWD" -s "$sb" -c 'approval_policy="never"' -o "$w/last.md")
+    [ -n "$model" ] && cx+=(-m "$model")
+    [ -n "$adddir" ] && cx+=(--add-dir "$adddir")
+    preamble="You are a headless worker. Do exactly the task below inside $(pwd) and nothing else. \
+Do not spawn agents or other workers. Do not commit or push. \
+$( [ "$sb" = read-only ] && echo "This is a read-only task: you may run commands (tests, git log …) but do not modify files. " )\
+End with a short report: files changed, commands run, what is verified, what is not."
+    rm -f "$w/last.md"
+    setsid env -u CLAUDE_CODE_SESSION_ID CODEX_HOME="$home" PATH="${cdir:+$cdir:}$PATH" \
+      CODEX_HUD_LABEL="$(meta_get "$w" name)" fcc-codex "${cx[@]}" "$preamble
+
+TASK:
+$task" < /dev/null > "$w/out.json" 2>> "$w/stderr.log" &
+    child=$!; fd7=none   # codex exec takes no follow-up messages: inbox stays queued
+  else
+    rm -f "$w/in.fifo"; mkfifo "$w/in.fifo"
+    setsid "${lane_env[@]}" "$bin" -p \
+      --append-system-prompt "$preamble" \
+      --allowedTools "${tools[@]}" \
+      --disallowedTools Agent Task Workflow \
+      "${lane_args[@]}" "${extra[@]}" \
+      --input-format stream-json --output-format stream-json --verbose --include-partial-messages \
+      < "$w/in.fifo" > "$w/out.json" 2>> "$w/stderr.log" &
+    child=$!
+    # Writer end of the stdin fifo (read-write open never blocks); the task is the first user message.
+    exec 7<>"$w/in.fifo"
+    printf '%s' "$task" | json_user_msg >&7 || true
+    fd7=open
+  fi
+  echo "$child" > "$w/child"
+  start=$(date +%s)
+  local think_stall=${FCC_THINK_STALL:-180} progress=$start off=0 size hit think think_at=0
+  [[ "$think_stall" =~ ^[0-9]+$ ]] || think_stall=180
+  { [ "$lane" = fcc ] && [ "$codex" = 0 ]; } || think_stall=0   # codex --json has no thinking deltas
+  ATTEMPT_REASON=""; ATTEMPT_CODE=0
+  while kill -0 "$child" 2>/dev/null; do
+    sleep 2
+    now=$(date +%s); last=$(stat -c %Y "$w/out.json" 2>/dev/null || echo "$now")
+    if [ -f "$w/ctl.stop" ]; then ATTEMPT_REASON=stopped
+    elif [ -f "$w/ctl.takeover" ] && [ "$lane" = fcc ]; then ATTEMPT_REASON=manual; rm -f "$w/ctl.takeover"
+    elif [ $((now - start)) -ge "$timeout" ]; then ATTEMPT_REASON=timeout
+    elif [ $((now - last)) -ge "$stall" ]; then ATTEMPT_REASON=stalled
+    elif [ "$think_stall" -gt 0 ]; then
+      # Progress = anything but reasoning: answer text, a tool call or its result, the final result.
+      # Only whole new lines are scanned (no overlap, no half-written event).
+      size=$(stat -c %s "$w/out.json" 2>/dev/null || echo 0)
+      if [ "$size" -gt "$off" ]; then
+        read -r off hit think < <(python3 -c 'import re,sys
+f=open(sys.argv[1],"rb"); o=int(sys.argv[2]); f.seek(o); b=f.read(); i=b.rfind(b"\n")+1; b=b[:i]
+hit=re.search(rb"\"(text_delta|input_json_delta|tool_use|tool_result)\"|\"type\":\"(user|result)\"", b)
+think=re.search(rb"\"thinking_delta\"|\"type\":\"thinking\"", b)
+print(o+i, 1 if hit else 0, 1 if think else 0)' "$w/out.json" "$off" 2>/dev/null || echo "$off 0 0")
+        if [ "$hit" = 1 ]; then progress=$now; think_at=0; elif [ "$think" = 1 ]; then think_at=$now; fi
+      fi
+      # Reasoning seen since the last progress and still arriving (last 30 s): a reasoning loop.
+      # Other events (system, hooks, rate limits) and silent tool runs never count.
+      [ "$think_at" -gt 0 ] && [ $((now - think_at)) -lt 30 ] && [ $((now - progress)) -ge "$think_stall" ] && ATTEMPT_REASON=thinking
+    fi
+    if [ "$fd7" = open ]; then
+      if [ -s "$w/inbox" ]; then
+        mv "$w/inbox" "$w/inbox.proc" 2>/dev/null || true
+        if [ -f "$w/inbox.proc" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            printf '%s' "$line" | json_user_msg >&7 || true
+            printf '%s\n' "$line" >> "$w/inbox.sent"
+          done < "$w/inbox.proc"
+          rm -f "$w/inbox.proc"
+        fi
+      elif grep -aq '"type":"result"' "$w/out.json" 2>/dev/null; then
+        exec 7>&-; fd7=closed   # turn finished and nothing queued: let claude exit
+      fi
+    fi
+    if [ -n "$ATTEMPT_REASON" ]; then
+      kill -TERM -- "-$child" 2>/dev/null; sleep 3; kill -KILL -- "-$child" 2>/dev/null
+      break
+    fi
+  done
+  wait "$child" 2>/dev/null; ATTEMPT_CODE=$?
+  [ "$fd7" = open ] && exec 7>&-
+  rm -f "$w/in.fifo"
+  # Codex events → one Claude-style result line, so result/status/review/retry read it unchanged.
+  [ "$codex" = 1 ] && codex_result "$w" "$ATTEMPT_CODE" "$start" >> "$w/out.json"
+  if [ -z "$ATTEMPT_REASON" ]; then
+    local rc=0; last_result_ok "$w/out.json" || rc=$?
+    # A review that reached a verdict is complete even if it probed a denied command.
+    if [ "$rc" -eq 2 ] && [ "$(meta_get "$w" kind)" = review ] && grep -aqE 'VERDICT: (CLEAN|BLOCKED)' "$w/out.json"; then rc=0; fi
+    # BugHunter reviews the diff in its prompt and is told to use no tools: zero calls is correct.
+    case "$(meta_get "$w" role)" in bughunter*) [ "$rc" -eq 3 ] && rc=0 ;; esac
+    if [ "$ATTEMPT_CODE" -ne 0 ] || [ "$rc" -eq 1 ]; then ATTEMPT_REASON=failed
+    elif [ "$rc" -eq 2 ]; then meta_set "$w" denied_calls "$(grep -a '"type":"result"' "$w/out.json" | tail -1 | python3 -c 'import json,sys; print(len(json.loads(sys.stdin.read()).get("permission_denials") or []))' 2>/dev/null)"
+    elif [ "$rc" -eq 3 ]; then ATTEMPT_REASON=notools; fi
+    # A free write task that reports "done" without changing anything made it up.
+    if [ -z "$ATTEMPT_REASON" ] && [ "$lane" = fcc ] && [ "${FCC_REQUIRE_WRITES:-1}" != 0 ] &&
+       [[ ",$allow," == *,Write[,\(]* || ",$allow," == *,Edit[,\(]* || ",$allow," == *,MultiEdit[,\(]* ]] && [ "$(meta_get "$w" kind)" != review ] && ! wrote_files "$w"; then
+      ATTEMPT_REASON=nowrites
+    fi
+  fi
+  printf '%s lane=%s reason=%s code=%s\n' "$(date +%T)" "$lane" "${ATTEMPT_REASON:-ok}" "$ATTEMPT_CODE" >> "$w/attempts.log"
+}
+
+# codex exec --json events in $1/out.json (+ -o last.md) → a stream-json "result" line on stdout.
+# is_error unless a turn completed and none failed; tool_calls counts commands/edits/MCP calls.
+codex_result() {
+  python3 - "$1/out.json" "$1/last.md" "$2" "$3" <<'PY' 2>/dev/null
+import json, sys, time
+path, last, code, start = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+text, err, turns, calls, failed = "", "", 0, 0, False
+for line in open(path, errors="replace"):
+    try: e = json.loads(line)
+    except ValueError: continue
+    t, i = e.get("type"), e.get("item") or {}
+    if t == "turn.completed": turns += 1
+    elif t == "turn.failed": failed = True; err = str((e.get("error") or {}).get("message", "")) or err
+    elif t == "error": err = str(e.get("message", "")) or err
+    elif t == "item.completed":
+        if i.get("type") == "agent_message" and str(i.get("text", "")).strip(): text = i["text"].strip()
+        elif i.get("type") in ("command_execution", "file_change", "mcp_tool_call", "web_search"): calls += 1
+try: text = open(last, errors="replace").read().strip() or text
+except OSError: pass
+bad = failed or code != 0 or turns == 0
+print(json.dumps({"type": "result", "subtype": "error" if bad else "success", "is_error": bad,
+                  "result": text or err, "num_turns": turns, "duration_ms": int((time.time() - start) * 1000),
+                  "engine": "codex", "tool_calls": calls}))
+PY
+}
+
+# Why did a free worker stall/fail? Correlate the FCC server log with the attempt window:
+# per-provider 429 / 5xx / timeouts / OK, queue pressure (running workers vs concurrency).
+# Writes $w/diag.txt, meta stall_diag=<short>, cools the model down for 10 min if its
+# provider was failing, and refreshes routing (fcc-diag --auto) in the background.
+stall_diag() {
+  local w=$1 reason=$2
+  local short
+  short=$(python3 - "$w" "$reason" "$HOME/.fcc" "$(meta_get "$w" model)" "$(meta_get "$w" started)" \
+            "$(ls -d "$ROOT"/*/ 2>/dev/null | while read -r d; do is_running "${d%/}" && echo x; done | wc -l)" <<'PY' 2>/dev/null
+import collections, json, os, re, sys, time
+from datetime import datetime
+w, reason, home, model, started, running = sys.argv[1:7]
+now = time.time()
+t0 = max(float(started or now - 300), now - 900)
+hosts = {"integrate.api.nvidia.com": "nvidia_nim", "openrouter.ai": "open_router", "api.cerebras.ai": "cerebras"}
+stats = collections.defaultdict(collections.Counter)
+timeouts = 0
+rid_prov, rid_timeouts = {}, []
+log = os.path.join(home, "logs", "server.log")
+try:
+    with open(log, "rb") as fh:
+        fh.seek(max(0, os.path.getsize(log) - (8 << 20)))
+        lines = fh.read().decode("utf8", "replace").splitlines()[1:]
+except OSError:
+    lines = []
+for raw in lines:
+    try:
+        e = json.loads(raw)
+        ts = datetime.fromisoformat(e["time"]).timestamp()
+    except Exception:
+        continue
+    if ts < t0:
+        continue
+    msg = e.get("message", "")
+    rid = e.get("request_id")
+    m = re.search(r"https://([^/]+)/\S* \"HTTP/1\.1 (\d{3})", msg)
+    if m:
+        stats[hosts.get(m.group(1), m.group(1))][m.group(2)] += 1
+        if rid: rid_prov[rid] = hosts.get(m.group(1), m.group(1))
+    elif re.search(r"timed? ?out|ReadTimeout", msg, re.I):
+        rid_timeouts.append(rid)
+    pm = re.match(r"Provider (\w+) recovery", msg)
+    if pm and rid: rid_prov[rid] = pm.group(1)
+conc = 4
+try:
+    for l in open(os.path.join(home, ".env")):
+        if l.startswith("PROVIDER_MAX_CONCURRENCY="): conc = int(l.split("=", 1)[1])
+except Exception: pass
+prov = model.split("/", 1)[0] if model else ""
+timeouts = sum(1 for r in set(rid_timeouts) if rid_prov.get(r) == prov)  # only this worker's provider
+mine = stats.get(prov, collections.Counter())
+bad = sum(v for k, v in mine.items() if k == "429" or k.startswith("5"))
+good = mine.get("200", 0)
+if reason == "thinking":
+    verdict = f"a modell csak gondolkodott, nem válaszolt és nem hívott eszközt"
+    cool = True
+elif bad and bad >= good:
+    verdict = f"{prov} korlátoz/hibázik ({', '.join(f'{k}×{v}' for k, v in mine.most_common(3))})"
+    cool = False  # provider-wide limits: the adaptive slot cap handles it; cooling would pile load elsewhere
+elif sum(1 for d in os.listdir(os.path.dirname(w)) if os.path.exists(os.path.join(os.path.dirname(w), d, "active")) and not os.path.exists(os.path.join(os.path.dirname(w), d, "exit")) and open(os.path.join(os.path.dirname(w), d, "meta")).read().count(f"model={prov}/")) > conc:
+    verdict = f"{prov} túlterhelt (több worker, mint {conc} hely)"
+    cool = False
+elif timeouts:
+    verdict = f"szolgáltató időtúllépés ×{timeouts}"
+    cool = True
+elif not mine:
+    verdict = f"nem jött válasz a {prov or 'modell'} felől"
+    cool = True
+else:
+    verdict = "a modell lassú/elakadt, a szolgáltató válaszolt"
+    cool = reason in ("stalled", "notools", "nowrites")
+path = os.path.join(home, "cooldown.json")
+try: d = json.load(open(path))
+except Exception: d = {}
+if cool and model:  # never cool one of the last two usable models
+    try: states = json.load(open(os.path.join(home, "diag.json"))).get("states", {})
+    except Exception: states = {}
+    usable = [k for k, v in states.items() if k != model and v.get("state") in ("ok", "slow", "limited") and d.get(k, 0) <= now]
+    cool = len(usable) >= 2
+if cool and model:
+    d = {k: v for k, v in d.items() if v > now}
+    d[model] = now + 600
+    json.dump(d, open(path + ".tmp", "w")); os.replace(path + ".tmp", path)
+with open(os.path.join(w, "diag.txt"), "w") as out:
+    out.write(f"reason={reason} model={model} window={int(now - t0)}s running={running}/{conc}\n")
+    for p, c in sorted(stats.items()):
+        out.write(f"  {p}: " + ", ".join(f"{k}×{v}" for k, v in sorted(c.items())) + "\n")
+    out.write(f"  timeouts={timeouts}\nverdict: {verdict}\ncooldown: {'10 min' if cool else 'no'}\n")
+print(verdict)
+PY
+)
+  [ -n "$short" ] && meta_set "$w" stall_diag "$short"
+  setsid -f flock -n "$HOME/.fcc/diag.lock" "$HOME/.local/bin/fcc-diag" --auto >/dev/null 2>&1 < /dev/null || true
+}
+
+# Handoff note for Claude: what the free worker already did, so it continues instead of restarting.
+handoff() {
+  python3 - "$1/fcc.json" "$2" "$1/inbox.sent" <<'PY' 2>/dev/null
+import json, sys
+path, reason = sys.argv[1], sys.argv[2]
+touched, cmds, last = [], [], ""
+for line in open(path, errors="replace"):
+    try: e = json.loads(line)
+    except ValueError: continue
+    i = e.get("item") or {}
+    if e.get("type") == "item.completed":   # -e codex events
+        if i.get("type") == "file_change":
+            for c in i.get("changes") or []:
+                if c.get("path") and c["path"] not in touched: touched.append(c["path"])
+        elif i.get("type") == "command_execution" and i.get("command"):
+            cmds.append(str(i["command"]).splitlines()[0][:120])
+        elif i.get("type") == "agent_message" and str(i.get("text", "")).strip():
+            last = i["text"].strip()
+        continue
+    if e.get("type") != "assistant": continue
+    for b in (e.get("message") or {}).get("content") or []:
+        if b.get("type") == "text" and b.get("text", "").strip(): last = b["text"].strip()
+        if b.get("type") != "tool_use": continue
+        i = b.get("input") or {}
+        if b.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit") and (i.get("file_path") or i.get("notebook_path")):
+            f = i.get("file_path") or i.get("notebook_path")
+            if f not in touched: touched.append(f)
+        elif b.get("name") == "Bash" and i.get("command"):
+            cmds.append(i["command"].splitlines()[0][:120])
+print(f"HANDOFF: a free-model worker started this task and stopped ({reason}). Continue from its state; do not redo finished parts.")
+print("Files it changed (check them, keep what is correct): " + (", ".join(touched) if touched else "none"))
+if cmds: print("Last commands it ran: " + " | ".join(cmds[-5:]))
+if last: print("Its last note: " + last[:600])
+try:
+    sent = [l.strip() for l in open(sys.argv[3], errors="replace") if l.strip()]
+except OSError:
+    sent = []
+if sent: print("Messages the user sent to the previous worker: " + " | ".join(sent))
+PY
+}
+
+# 0 = clean result, 1 = error / no result, 2 = finished but tool calls were denied,
+# 3 = claimed done without a single real tool call (tool use written as text)
+# (a weak model that keeps trying tools it was not granted has not done the task).
+last_result_ok() {
+  python3 -c 'import json,sys
+lines=[l for l in open(sys.argv[1],errors="replace").read().splitlines() if l.strip()]
+d=json.loads(lines[-1]) if lines else {}
+if d.get("type")!="result" or d.get("is_error"): sys.exit(1)
+if d.get("permission_denials"): sys.exit(2)
+calls=sum(1 for l in lines for e in [json.loads(l)] if e.get("type")=="assistant"
+          for b in (e.get("message") or {}).get("content") or [] if b.get("type")=="tool_use")
+calls+=d.get("tool_calls") or 0   # -e codex: counted by codex_result
+sys.exit(3 if calls==0 else 0)' "$1" 2>/dev/null
+}
+
+# Did this attempt change anything? A write-tool call, or any file under the task dir
+# (not node_modules/.git) newer than the attempt's start mark.
+wrote_files() {
+  grep -aqE '"type":"tool_use","id":"[^"]*","name":"(Edit|Write|MultiEdit|NotebookEdit)"|"type":"file_change"' "$1/out.json" 2>/dev/null && return 0
+  [ -n "$(find "$PWD" \( -path "$(cd "$1" && pwd -P)" -o -name node_modules -o -name .git -o -name __pycache__ -o -name .cache \
+         -o -name .pytest_cache \) -prune -o -type f -newer "$1/start.mark" -print -quit 2>/dev/null)" ]
+}
+
+# True when a fresh diag cache (<15 min, the refresh interval) says no free model is healthy
+# and fcc-diag did not flag that verdict as suspect (all probes failed locally while FCC served).
+free_all_down() {
+  python3 -c 'import json,sys,time
+d=json.load(open(sys.argv[1]))
+sys.exit(0 if time.time()-d.get("ts",0)<900 and not d.get("healthy") and not d.get("suspect") else 1)' \
+    "${FCC_DIAG_CACHE:-$HOME/.fcc/diag.json}" 2>/dev/null
+}
+
+meta_get() { sed -n "s/^$2=//p" "$1/meta" 2>/dev/null | tail -1; }
+meta_set() { printf '%s=%s\n' "$2" "$3" >> "$1/meta"; }
+
+# Free models worth trying, best first: ok > slow > limited (429 is temporary; FCC's own
+# fallback chain absorbs it), never down / bad-output / cooling down. Args: models to skip.
+candidates() {
+  python3 - "${FCC_DIAG_CACHE:-$HOME/.fcc/diag.json}" "$HOME/.fcc/cooldown.json" "$@" <<'PY' 2>/dev/null
+import json, sys, time
+cache, coolf, skip = sys.argv[1], sys.argv[2], set(sys.argv[3:])
+try: d = json.load(open(cache))
+except Exception: sys.exit(0)
+if time.time() - d.get("ts", 0) > 1800: sys.exit(0)
+try: cool = json.load(open(coolf))
+except Exception: cool = {}
+rank = {"ok": 0, "slow": 1, "limited": 2}
+order = d.get("ranked") or list(d.get("states", {}))
+st = d.get("states", {})
+ms = [m for m in order if (st.get(m) or {}).get("state") in rank and m not in skip and cool.get(m, 0) < time.time()]
+ms.sort(key=lambda m: rank[st[m]["state"]])
+print(" ".join(ms))
+PY
+}
+
+# Cap on running free workers PER PROVIDER across all sessions (FCC_MAX_WORKERS, default =
+# the server's PROVIDER_MAX_CONCURRENCY, which FCC also applies per provider). A worker whose
+# provider is full moves to a model on a provider with room; only when every provider is
+# full does it wait ("queued") instead of piling up in the server queue and looking stalled.
+max_workers() {
+  local n=${FCC_MAX_WORKERS:-$(sed -n 's/^PROVIDER_MAX_CONCURRENCY=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)}
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] && echo "$n" || echo 4
+}
+# Slots per provider. Defaults follow what the free tiers bear for Claude Code traffic
+# (one request per tool step): nvidia_nim 3, open_router 4, cerebras 1 (5 req/min).
+# (never above the server's PROVIDER_MAX_CONCURRENCY).
+# Override: FCC_MAX_NVIDIA_NIM / FCC_MAX_OPEN_ROUTER / FCC_MAX_CEREBRAS, or FCC_MAX_WORKERS
+# for all. A provider that answered mostly 429 in the last minute gets 2 fewer slots (min 1).
+provider_caps() {
+  python3 - "$(max_workers)" "${FCC_MAX_WORKERS:-}" <<'PY' 2>/dev/null
+import json, os, subprocess, sys, time
+base, forced = int(sys.argv[1]), sys.argv[2]
+caps = {"nvidia_nim": 3, "open_router": 4, "cerebras": 1}
+out = {}
+st = {}
+path = os.path.expanduser("~/.fcc/serverstate.json")
+try:
+    if not os.path.exists(path) or time.time() - os.path.getmtime(path) > 5:
+        subprocess.run([os.path.expanduser("~/.local/bin/fcc-serverstate")], capture_output=True, timeout=2)
+    st = json.load(open(path)).get("providers", {})
+except Exception:
+    pass
+for p in set(caps) | set(st):
+    def num(v, d):
+        try:
+            v = int(v)
+            return v if v > 0 else d
+        except (TypeError, ValueError):
+            return d
+    n = num(forced, None) if forced else None
+    if n is None:
+        n = num(os.environ.get("FCC_MAX_" + p.upper()), min(caps.get(p, base), base))
+    s = st.get(p) or {}
+    if s.get("429", 0) > s.get("ok", 0):
+        n = max(1, n - 2)
+    out[p] = n
+print(" ".join(f"{k}={v}" for k, v in out.items()))
+PY
+}
+
+claim_slot() {  # per-provider slots; may switch to a model on a provider with room. 1 = stopped
+  local w=$1 max d m p cands c
+  max=$(max_workers)
+  while :; do
+    [ -f "$w/ctl.stop" ] && { rm -f "$w/queued"; return 1; }
+    [ -f "$w/ctl.takeover" ] && { rm -f "$w/queued"; return 0; }  # Claude does not need a slot
+    m=$(meta_get "$w" model)
+    if [ -z "$m" ]; then  # no routing info: use the server's own MODEL (its fallbacks still apply)
+      m=$(sed -n 's/^MODEL=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)
+      [ -n "$m" ] && meta_set "$w" model "$m"
+      rm -f "$w/queued"; touch "$w/active"; return 0
+    fi
+    if [ "$(meta_get "$w" pinned)" = 1 ]; then cands=$m; else cands="$m $(candidates "$m")"; fi
+    local caps; caps=$(provider_caps)
+    if c=$(
+      exec 9> "$HOME/.fcc/slots.lock"
+      flock -w 10 9 || exit 1
+      declare -A used=() cap=()
+      for kv in $caps; do cap[${kv%%=*}]=${kv#*=}; done
+      for d in "$ROOT"/*/; do
+        d=${d%/}
+        [ -f "$d/active" ] && is_running "$d" || continue
+        p=$(meta_get "$d" model); p=${p%%/*}; used[$p]=$(( ${used[$p]:-0} + 1 ))
+      done
+      for c in $cands; do
+        p=${c%%/*}
+        if [ "${used[$p]:-0}" -lt "${cap[$p]:-$max}" ]; then touch "$w/active"; echo "$c"; exit 0; fi
+      done
+      exit 1
+    ); then
+      rm -f "$w/queued"
+      [ "$c" != "$m" ] && { meta_set "$w" switched_from "$m (provider full)"; meta_set "$w" model "$c"; }
+      return 0
+    fi
+    [ -f "$w/queued" ] || date +%s > "$w/queued"
+    sleep 3
+  done
+}
+
+# UI language: FCC_LANG, else Claude Code's "language" setting; English by default.
+ui_lang() {
+  [ -n "${_UI_LANG:-}" ] && { echo "$_UI_LANG"; return; }
+  local v=${FCC_LANG:-} d
+  if [ -z "$v" ]; then
+    for d in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+      [ -n "$d" ] && [ -f "$d/settings.json" ] || continue
+      v=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("language",""))' "$d/settings.json" 2>/dev/null)
+      [ -n "$v" ] && break
+    done
+  fi
+  case "${v,,}" in hu*|magyar*) echo hu ;; *) echo en ;; esac
+}
+_UI_LANG=$(ui_lang)
+t() { [ "$(ui_lang)" = hu ] && printf '%s' "$1" || printf '%s' "$2"; }  # t "magyar" "english"
+
+is_running() { [ ! -f "$1/exit" ] && [ -f "$1/pid" ] && kill -0 "$(cat "$1/pid")" 2>/dev/null; }
+
+# Push the running count into a tmux option; the status bar only reads it
+# (no #() polling — see ~/.tmux.conf). Cleared when nothing runs.
+tmux_update() {
+  command -v tmux >/dev/null || return 0
+  local n=0 w
+  for w in "$ROOT"/*/; do is_running "${w%/}" && n=$((n + 1)); done
+  if [ "$n" -gt 0 ]; then
+    tmux set -g @fcc_workers "FCC ◯ $n $(t fut running)" 2>/dev/null || true
+  else
+    tmux set -gu @fcc_workers 2>/dev/null || true
+  fi
+}
+
+state_of() {
+  local w=$1
+  if [ ! -f "$w/exit" ]; then is_running "$w" && echo running || echo lost; return; fi
+  local code; code=$(cat "$w/exit")
+  if [ "$code" = 124 ]; then echo timeout; return; fi
+  if [ "$code" = 125 ]; then echo stalled; return; fi
+  if [ "$code" = 126 ]; then echo denied; return; fi
+  if [ "$code" = 130 ]; then echo stopped; return; fi
+  if grep -q '^kind=' "$w/meta" 2>/dev/null; then
+    [ "$code" = 0 ] && echo done || echo "failed($code)"; return
+  fi
+  if python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]); sys.exit(1 if d.get("is_error") else 0)' "$w/out.json" 2>/dev/null; then
+    echo done
+  else
+    echo "failed($code)"
+  fi
+}
+
+model_short() {
+  local w=$1 m
+  m=$(meta_get "$w" model)
+  [ "$(meta_get "$w" engine)" = codex ] && [ "$(meta_get "$w" phase)" != claude ] && m="codex·${m##*/}"
+  [ -n "$m" ] && printf ' [%s]' "${m##*/}"
+}
+
+cmd_status() {
+  local any=0
+  for w in "$ROOT"/*/; do
+    [ -d "$w" ] || continue; any=1
+    w=${w%/}
+    printf '%-34s %-11s%s %s\n' "$(basename "$w")" "$(state_of "$w")" "$(model_short "$w")" "$(head -c 70 "$w/prompt.txt" | tr '\n' ' ')"
+  done
+  [ $any = 1 ] || echo "no workers"
+}
+
+cmd_result() {
+  local w="$ROOT/${1:?ID}"; [ -d "$w" ] || die "no worker $1"
+  python3 -c 'import json,sys
+raw=open(sys.argv[1]).read().strip()
+try:
+    d=json.loads(raw.splitlines()[-1]); print(d.get("result","")); print("\n[turns=%s duration=%ss error=%s]"%(d.get("num_turns"),round((d.get("duration_ms") or 0)/1000),d.get("is_error")))
+except Exception: print(raw[-2000:] or "(no output yet)")' "$w/out.json"
+  local role; role=$(meta_get "$w" role)
+  if [ -f "$w/exit" ] && [[ "$role" == bughunter* ]]; then
+    echo; echo "--- validated by gitguardex ---"
+    fcc-bughunter verdict "$w/diff.patch" "$w/out.json" $( [ "$role" = bughunter-truncated ] && echo --truncated ) || true
+  fi
+}
+
+# Read-only code review of a branch diff on the free models (Codex-quota fallback).
+cmd_review() {
+  local OPTIND=1 dir="" base="origin/main" focus="" timeout=1200 extra="" role=${FCC_REVIEW_ROLE:-auto}
+  while getopts "d:b:f:t:x:r:" opt; do
+    case $opt in
+      d) dir=$OPTARG ;; b) base=$OPTARG ;; f) focus=$OPTARG ;; t) timeout=$OPTARG ;; x) extra=$OPTARG ;;
+      r) role=$OPTARG ;;
+      *) die "bad option" ;;
+    esac
+  done
+  [ -n "$dir" ] && [ -d "$dir" ] || die "-d DIR (git checkout/worktree) required"
+  git -C "$dir" rev-parse --verify -q "$base" >/dev/null || die "base ref $base not found in $dir"
+  if [ "$role" = auto ]; then   # BugHunter when gitguardex is installed, else the classic review
+    if [ -n "$focus$extra" ]; then role=classic   # -f/-x are classic-review options: honour them
+    elif command -v fcc-bughunter >/dev/null && fcc-bughunter which >/dev/null 2>&1; then role=bughunter
+    else role=classic; echo "fcc-worker: gitguardex not found (npm i -g @imdeadpool/guardex) — classic review" >&2; fi
+  fi
+  case "$role" in
+    bughunter)
+      command -v fcc-bughunter >/dev/null || die "fcc-bughunter not found"
+      fcc-bughunter which >/dev/null || die "gitguardex bug-hunter.js not found (install gx or set GUARDEX_BUG_HUNTER_JS)"
+      [ -z "$focus$extra" ] || echo "fcc-worker: -f/-x are ignored by the bughunter role (diff-only review)" >&2
+      local tmp; tmp=$(mktemp -d "$ROOT/.bughunter.XXXXXX")
+      git -C "$dir" -c core.quotepath=off diff --no-ext-diff --no-textconv --no-color "$base...HEAD" > "$tmp/diff.patch" \
+        || { rm -rf "$tmp"; die "git diff $base...HEAD failed in $dir"; }
+      [ -s "$tmp/diff.patch" ] || { rm -rf "$tmp"; die "no changes on HEAD vs $base in $dir"; }
+      local cut; cut=$(fcc-bughunter prompt "$tmp/diff.patch" "$tmp/prompt.txt") || { rm -rf "$tmp"; die "fcc-bughunter prompt failed"; }
+      local r=bughunter; [ "$cut" = truncated ] && r=bughunter-truncated
+      # Read tools only satisfy --allowedTools; the gitguardex prompt forbids using any.
+      local id; id=$(cmd_run -n bughunter -k review -d "$dir" -t "$timeout" -a "Read,Glob,Grep" \
+        -P "$tmp/prompt.txt" -D "$tmp/diff.patch" -R "$r") || { rm -rf "$tmp"; exit 2; }
+      rm -rf "$tmp"; printf '%s\n' "$id"; return ;;
+    classic) ;;
+    *) die "-r must be bughunter, classic or auto" ;;
+  esac
+  local prompt="Review the changes on the current branch against $base for correctness bugs and safety.
+Run: git diff $base...HEAD  (and git log --oneline $base..HEAD). Read any file you need for context.
+${extra:+Files outside the repo that the change depends on are readable under: $extra
+}${focus:+Focus: $focus
+}Check: bugs and broken behaviour, wrong commands/flags, secrets or credentials, over-broad permissions,
+destructive operations, invalid config/JSON/YAML, unintended churn.
+
+Shell: only these commands run here — git (diff, log, show, status, blame, ls-files, merge-base,
+rev-parse), grep, ls, cat, head, tail, wc, cut, stat, diff, jq, and parse-only checks (bash -n, sh -n,
+shellcheck, python3 -B -m py_compile, node --check). Anything else (python3 -c, node -e, tests, pipes into
+other tools) is denied: do not try it. Reason from the code instead, and use the Read and Grep tools.
+
+Rules for findings:
+- A finding needs evidence you actually saw: quote the line, or name the file:line and the command output.
+- \"I could not verify X\" is NOT a finding. Put such items under a final heading 'Not verified' with the
+  reason (file unreadable, tool denied). They never affect the verdict.
+- CRITICAL/HIGH only for a concrete defect that breaks behaviour, leaks secrets, or is unsafe.
+
+Output: findings ranked CRITICAL / HIGH / MEDIUM / LOW, each: severity, file:line, defect, evidence,
+one-line fix. Then 'Not verified' (may be empty). Last line, exactly one of:
+VERDICT: CLEAN      (no CRITICAL or HIGH finding)
+VERDICT: BLOCKED    (at least one CRITICAL or HIGH finding with evidence)"
+  cmd_run -n review -k review -d "$dir" -t "$timeout" ${extra:+-x "$extra"} \
+    -a "Read,Glob,Grep,$REVIEW_BASH" "$prompt"
+}
+
+cmd_log() { local w="$ROOT/${1:?ID}"; cat "$w/stderr.log" "$w/out.json" 2>/dev/null | tail -60; }
+
+resolve_ids() {  # ID prefix | all → worker dirs that are running
+  local arg=${1:?ID or all} w
+  for w in "$ROOT"/*/; do
+    w=${w%/}
+    is_running "$w" || continue
+    if [ "$arg" = all ] || [[ "$(basename "$w")" == *"$arg"* ]]; then printf '%s\n' "$w"; fi
+  done
+}
+
+cmd_stop() {
+  local w n=0
+  while read -r w; do
+    [ -n "$w" ] || continue
+    touch "$w/ctl.stop"; n=$((n + 1)); echo "stop → $(basename "$w")"
+  done < <(resolve_ids "${1:-}")
+  [ $n -gt 0 ] || die "no running worker matches '${1:-}'"
+}
+
+cmd_msg() {
+  local w n=0 text
+  [ $# -ge 2 ] || die "usage: fcc-worker msg ID|all \"text\""
+  text=$(printf '%s' "${*:2}" | tr '\r\n' '  ')
+  while read -r w; do
+    [ -n "$w" ] || continue
+    if [ "$(meta_get "$w" engine)" = codex ] && [ "$(meta_get "$w" phase)" != claude ]; then
+      echo "$(basename "$w"): $(t 'codex worker — nem fogad üzenetet' 'codex worker takes no messages')" >&2; continue
+    fi
+    printf '%s\n' "$text" >> "$w/inbox"; n=$((n + 1)); echo "$(t üzenet msg) → $(basename "$w")"
+  done < <(resolve_ids "${1:-}")
+  [ $n -gt 0 ] || die "no running worker matches '${1:-}'"
+}
+
+cmd_takeover() {
+  local w n=0
+  while read -r w; do
+    [ -n "$w" ] || continue
+    [ "$(meta_get "$w" phase)" = claude ] && { echo "$(t "már Claude-on fut" "already on Claude"): $(basename "$w")"; continue; }
+    touch "$w/ctl.takeover"; n=$((n + 1)); echo "$(t "Claude átveszi" "Claude takes over") → $(basename "$w")"
+  done < <(resolve_ids "${1:-}")
+  [ $n -gt 0 ] || die "no running free worker matches '${1:-}'"
+}
+
+cmd_retry() {
+  local id=${1:?ID}; shift
+  local w; w=$(ls -d "$ROOT"/*"$id"* 2>/dev/null | head -1)
+  [ -d "$w" ] || die "no worker $id"
+  is_running "$w" && die "$(basename "$w") is still running (stop it first)"
+  local m=""
+  if [ "${1:-}" = -m ]; then m=${2:?model}; fi
+  cmd_run -n "$(meta_get "$w" name)-r" -d "$(meta_get "$w" dir)" -a "$(meta_get "$w" allow)" \
+    -t "$(meta_get "$w" timeout)" -k "$(meta_get "$w" kind)" ${m:+-m "$m"} \
+    "$(cat "$w/prompt.txt")"
+}
+
+cmd_clean() {
+  local days=1 w n=0
+  [ "${1:-}" = --days ] && days=${2:?N}
+  for w in "$ROOT"/*/; do
+    w=${w%/}
+    [ -f "$w/exit" ] || continue
+    if [ -n "$(find "$w/exit" -mtime +"$((days - 1))" -print 2>/dev/null)" ] || [ "$days" = 0 ]; then
+      rm -rf -- "$w"; n=$((n + 1))
+    fi
+  done
+  echo "removed $n finished worker(s) older than $days day(s)"
+}
+
+cmd_top() {  # live view of ALL workers (every session); Ctrl-C to quit
+  trap 'tput cnorm 2>/dev/null; exit 0' INT TERM
+  tput civis 2>/dev/null || true
+  while :; do
+    local running=0 w
+    for w in "$ROOT"/*/; do is_running "${w%/}" && running=$((running + 1)); done
+    local out
+    out=$(echo '{"session_id":"*"}' | FCC_HUD_ALL=1 COLUMNS=$(tput cols 2>/dev/null || echo 100) "$HOME/.local/bin/claude-fcc-hud")
+    printf '\033[H%s\n%s\n\n\033[2m%s · stop <id|all> · takeover <id> · retry <id> · Ctrl-C %s\033[0m\033[J' \
+      "$(t Fut Running): $running worker$( [ "$(ui_lang)" = en ] && [ "$running" != 1 ] && echo s)" \
+      "${out:-$(t "nincs futó worker" "no running workers")}" \
+      "$(date +%T)" "$(t kilép quit)"
+    sleep 1
+  done
+}
+
+trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
+
+# Mixed swarm from a task file. Every line is validated first, so a typo launches nothing.
+cmd_swarm() {
+  local OPTIND=1 file="" timeout=900 wait_flag=0 opt a args=()
+  for a in "$@"; do [ "$a" = --wait ] && args+=(-w) || args+=("$a"); done   # long form
+  set -- "${args[@]}"
+  while getopts "f:t:w" opt; do
+    case $opt in f) file=$OPTARG ;; t) timeout=$OPTARG ;; w) wait_flag=1 ;; *) die "bad option" ;; esac
+  done
+  [ -f "$file" ] || die "usage: fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait]"
+  local kinds=() names=() dirs=() access=() tasks=() line kind name d acc task n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    IFS='|' read -r kind name d acc task <<< "$line"
+    kind=$(trim "$kind"); name=$(trim "$name"); d=$(trim "$d"); acc=$(trim "$acc"); task=$(trim "$task")
+    case "$kind" in free|codex|claude) ;; *) die "line $n: KIND must be free, codex or claude" ;; esac
+    [ -n "$name" ] || die "line $n: missing NAME"
+    d="${d/#\~/$HOME}"; [ -d "$d" ] || die "line $n: no such directory: $d"
+    [ -n "$acc" ] || acc=read
+    if [ "${task:0:1}" = @ ]; then
+      local bf="${task:1}"; bf="${bf/#\~/$HOME}"
+      [ -f "$bf" ] || die "line $n: no such brief file: $bf"
+      task=$(cat "$bf")
+    fi
+    [ -n "$task" ] || die "line $n: missing TASK"
+    kinds+=("$kind"); names+=("$name"); dirs+=("$d"); access+=("$acc"); tasks+=("$task")
+  done < "$file"
+  [ ${#kinds[@]} -gt 0 ] || die "no tasks in $file"
+  local i id extra failed=0 ids=() labels=()
+  for i in "${!kinds[@]}"; do
+    case "${kinds[$i]}" in free) extra=() ;; codex) extra=(-e codex) ;; claude) extra=(-m claude) ;; esac
+    id=$("$0" run "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" "${tasks[$i]}") ||
+      { echo "${kinds[$i]} ${names[$i]} FAILED-TO-START" >&2; failed=1; continue; }
+    printf '%-6s %-20s %s\n' "${kinds[$i]}" "${names[$i]}" "$id"
+    ids+=("$id"); labels+=("${kinds[$i]} ${names[$i]}")
+  done
+  [ "$wait_flag" = 1 ] || return 0
+  # -w: wait until no worker runs. "lost" (no live pid, no exit file) counts as finished,
+  # except in the first 60 s, before the detached _exec has written its pid.
+  local st busy w
+  while :; do
+    busy=0
+    for id in "${ids[@]}"; do
+      w="$ROOT/$id"; st=$(state_of "$w")
+      if [ "$st" = running ] ||
+         { [ "$st" = lost ] && [ ! -f "$w/pid" ] && [ $(( $(date +%s) - $(meta_get "$w" started) )) -lt 60 ]; }; then
+        busy=1; break
+      fi
+    done
+    [ "$busy" = 0 ] && break
+    sleep 5
+  done
+  for i in "${!ids[@]}"; do
+    st=$(state_of "$ROOT/${ids[$i]}")
+    printf '\n=== %s %s — %s\n' "${labels[$i]}" "${ids[$i]}" "$st"
+    cmd_result "${ids[$i]}" 2>/dev/null | tail -n 15
+    [ "$st" = done ] || failed=1
+  done
+  return "$failed"
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  _exec) shift; cmd_exec "$@" ;;
+  review) shift; cmd_review "$@" ;;
+  diag) shift; exec "$HOME/.local/bin/fcc-diag" "$@" ;;
+  status) cmd_status ;;
+  result) shift; cmd_result "$@" ;;
+  log) shift; cmd_log "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  takeover) shift; cmd_takeover "$@" ;;
+  msg) shift; cmd_msg "$@" ;;
+  retry) shift; cmd_retry "$@" ;;
+  clean) shift; cmd_clean "$@" ;;
+  top) cmd_top ;;
+  swarm) shift; cmd_swarm "$@" ;;
+  *) sed -n '2,29p' "$0"; exit 2 ;;
+esac
