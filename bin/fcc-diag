@@ -92,6 +92,55 @@ def env_values():
     return out
 
 
+# Real worker outcomes (attempts.log) per model over the last FCC_DIAG_HISTORY_DAYS (7).
+# The probe is one small tool call; on real tasks some "ok" models stall most of the time
+# (kimi-k3.1-pro: 1 ok in 20, 2026-12-11), so history ranks healthy models and benches poor ones.
+HISTORY_DAYS = float(os.environ.get("FCC_DIAG_HISTORY_DAYS", "7"))
+POOR_MIN_N, POOR_RATE = 8, 0.25
+NEUTRAL = {"manual", "stopped"}   # user actions say nothing about the model
+
+
+def history_stats():
+    root = Path.home() / ".fcc" / "workers"
+    cutoff = time.time() - HISTORY_DAYS * 86400
+    stats = {}
+    for w in root.glob("*/"):
+        log, meta = w / "attempts.log", w / "meta"
+        try:
+            if log.stat().st_mtime < cutoff:
+                continue
+            lines = meta.read_text(errors="replace").splitlines()
+            attempts = [dict(x.split("=", 1) for x in l.split()[1:] if "=" in x)
+                        for l in log.read_text(errors="replace").splitlines() if "lane=" in l]
+        except OSError:
+            continue
+        # Models of the free attempts in order: each retry logs "switched_from=<model> (<reason>)";
+        # "(provider full)" is a slot switch before an attempt, not an attempt.
+        seq = [v.split(" (")[0] for k, _, v in (l.partition("=") for l in lines)
+               if k == "switched_from" and not v.endswith("(provider full)")]
+        final = [v for k, _, v in (l.partition("=") for l in lines) if k == "model"]
+        seq += final[-1:]
+        free = [a for a in attempts if a.get("lane") == "fcc"]
+        for model, a in zip(seq, free):
+            reason = a.get("reason", "")
+            if not model or model == "claude" or reason in NEUTRAL:
+                continue
+            ok, n = stats.get(model, (0, 0))
+            stats[model] = (ok + (reason == "ok"), n + 1)
+    return stats
+
+
+HISTORY_MIN_N = 10
+
+
+def history_score(stats, model):
+    ok, n = stats.get(model, (0, 0))
+    score = (ok + 1) / (n + 2)   # Laplace: 0.5 with no history
+    # A few lucky tasks must not put a new model ahead of proven ones: capped at neutral
+    # until it has HISTORY_MIN_N attempts (the round-robin keeps feeding it tasks).
+    return score if n >= HISTORY_MIN_N else min(score, 0.5)
+
+
 def first_key(value):
     """First API key: FCC >= 6.19 stores a JSON array, older a comma list."""
     if isinstance(value, str) and value.strip().startswith("["):
@@ -296,16 +345,24 @@ def main():
     with cf.ThreadPoolExecutor(len(models)) as ex:
         results = {m: r for m, *r in ex.map(probe, models)}
     rank = {m: i for i, m in enumerate(QUALITY)}
+    hist = history_stats()
+    # Probe-healthy but poor on real tasks: benched (state "poor"; fcc-worker never starts on it).
+    for m in models:
+        ok, n = hist.get(m, (0, 0))
+        if results[m][0] in ("ok", "slow") and n >= POOR_MIN_N and ok / n < POOR_RATE:
+            results[m] = ("poor", results[m][1], f"real tasks {ok}/{n} ok")
     for m in sorted(models, key=lambda m: rank.get(m, 99)):
         state, took, why = results[m]
         col = {"ok": "32", "slow": "33"}.get(state, "31")
         mark = "★" if m == chain[0] else " "
-        print(f"   {mark} {c(state.ljust(10), col)} {took:5.1f}s  {m} {why}")
+        ok, n = hist.get(m, (0, 0))
+        real = f"{ok}/{n} {ok / n:4.0%}" if n else "—"
+        print(f"   {mark} {c(state.ljust(10), col)} {took:5.1f}s  tasks {real:>10}  {m} {why}")
 
     def order_key(m):
         state = results[m][0]
-        tier = 0 if state == "ok" else 1 if state == "slow" else 2 if state == "limited" else 3
-        return (tier, rank.get(m, 99))
+        tier = {"ok": 0, "slow": 1, "poor": 2, "limited": 3}.get(state, 4)
+        return (tier, -history_score(hist, m), rank.get(m, 99))
 
     best = sorted(models, key=order_key)
     healthy = [m for m in best if results[m][0] in ("ok", "slow")]
