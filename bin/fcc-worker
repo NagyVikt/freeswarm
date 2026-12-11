@@ -2,15 +2,19 @@
 # fcc-worker — run one headless Claude Code worker on the free FCC models
 # (Kimi K3.1 Pro + cross-provider fallbacks, configured in ~/.fcc/.env).
 #
-#   fcc-worker run  -d DIR [-a TOOLS] [-t SECONDS] [-n NAME] [-m MODEL|claude] [-F off] "task prompt"
+#   fcc-worker run  -d DIR [-a TOOLS] [-t SECONDS] [-n NAME] [-m MODEL|claude] [-F off] [-c CMD] "task prompt"
 #                                # -m claude: real Claude worker; failed/stalled free workers are
 #                                # handed to Claude automatically unless -F off
 #                                # -e codex: free attempts run Codex CLI (fcc-codex exec) instead of
 #                                # Claude Code; same routing, retries and Claude takeover. No `msg`.
-#   fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait]
+#                                # -c CMD: check run in DIR (bash, FCC_CHECK_TIMEOUT s, default 600) after
+#                                # an attempt reports success; non-zero = failed attempt → retry, Claude
+#                                # takeover (not with -F off). Still failing at the end: check-failed (exit 3)
+#   fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait] [-c CMD]
 #                                # mixed swarm, one task per line: KIND | NAME | DIR | ACCESS | TASK
 #                                # KIND free|codex|claude, ACCESS read|write|tool list, TASK text or @file
 #                                # (all lines are checked before any worker starts; prints KIND NAME ID)
+#                                # -c CMD: check for every task whose ACCESS is not `read`
 #   fcc-worker review -d DIR [-b BASE] [-f FOCUS] [-t SECONDS] [-x EXTRA_DIR] [-r bughunter|classic]
 #                                # read-only review of DIR's branch vs BASE (origin/main)
 #                                # -r auto (default): bughunter when gitguardex is installed and no -f/-x, else classic
@@ -51,11 +55,11 @@ die() { printf 'fcc-worker: %s\n' "$*" >&2; exit 2; }
 
 cmd_run() {
   local OPTIND=1 dir="" allow="Read,Glob,Grep" timeout=900 name="w" model_override=""
-  local takeover=on kind=task adddir="" engine=claude prompt_file="" diff_file="" role=""
-  while getopts "d:a:t:n:m:F:k:x:e:P:D:R:" opt; do
+  local takeover=on kind=task adddir="" engine=claude prompt_file="" diff_file="" role="" check=""
+  while getopts "d:a:t:n:m:F:k:x:e:c:P:D:R:" opt; do
     case $opt in
       d) dir=$OPTARG ;; a) allow=$OPTARG ;; t) timeout=$OPTARG ;; n) name=$OPTARG ;; m) model_override=$OPTARG ;;
-      F) takeover=$OPTARG ;; k) kind=$OPTARG ;; x) adddir=$OPTARG ;; e) engine=$OPTARG ;;
+      F) takeover=$OPTARG ;; k) kind=$OPTARG ;; x) adddir=$OPTARG ;; e) engine=$OPTARG ;; c) check=$OPTARG ;;
       P) prompt_file=$OPTARG ;; D) diff_file=$OPTARG ;; R) role=$OPTARG ;;   # internal (review roles)
       *) die "bad option" ;;
     esac
@@ -123,6 +127,8 @@ PY
   [ -n "$model_override" ] && [ "$model_override" != claude ] && echo "pinned=1" >> "$w/meta"
   printf 'takeover=%s\nkind=%s\nadddir=%s\nengine=%s\n' "$takeover" "$kind" "$adddir" "$engine" >> "$w/meta"
   [ -n "$role" ] && meta_set "$w" role "$role"
+  # The check lives in its own file: quotes and newlines survive, and meta stays one key per line.
+  [ -n "$check" ] && { printf '%s\n' "$check" > "$w/check.sh"; meta_set "$w" check 1; }
 
   # Own systemd scope (own cgroup): setsid alone leaves the worker in the caller's cgroup,
   # so a killed/timed-out caller took it down with it (lost worker, 2026-12-08).
@@ -156,14 +162,14 @@ cmd_exec() {
     rm -f "$w/ctl.takeover" "$w/active"; lane=claude; meta_set "$w" phase claude; meta_set "$w" takeover_reason manual
   fi
   [ "$lane" = claude ] && meta_set "$w" phase claude
-  run_attempt "$w" "$lane" "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+  run_checked "$w" "$lane" "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
   [ "$lane" = fcc ] && case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) stall_diag "$w" "$reason" ;; esac
   # Another free model first (FCC_FREE_RETRIES, default 1; not for a pinned -m model), then Claude.
   local tries=${FCC_FREE_RETRIES:-1} used="$model" next
   [[ "$tries" =~ ^[0-9]+$ ]] || tries=1
   [ "$(meta_get "$w" pinned)" = 1 ] && tries=0
   while [ "$lane" = fcc ] && [ "$tries" -gt 0 ] && [ "$takeover" != off ] &&
-        case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) true ;; *) false ;; esac; do
+        case "$reason" in stalled|thinking|timeout|failed|notools|nowrites|check) true ;; *) false ;; esac; do
     tries=$((tries - 1))
     next=$(candidates $used | awk '{print $1}')
     [ -n "$next" ] || break
@@ -177,7 +183,7 @@ cmd_exec() {
       rm -f "$w/ctl.takeover" "$w/active"; reason=manual; meta_set "$w" takeover_reason manual; break
     fi
     model=$(meta_get "$w" model)
-    run_attempt "$w" fcc "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+    run_checked "$w" fcc "$timeout" "$model" "$allow" "$adddir"; reason=$ATTEMPT_REASON
     case "$reason" in stalled|thinking|timeout|failed|notools|nowrites) stall_diag "$w" "$reason" ;; esac
   done
   # Review: a BLOCKED (or verdict-less) free review is confirmed by Claude — after any retry.
@@ -190,7 +196,7 @@ cmd_exec() {
     meta_set "$w" phase claude
     meta_set "$w" takeover_reason "$reason"
     handoff "$w" "$reason" > "$w/handoff.txt"
-    run_attempt "$w" claude "$timeout" "" "$allow" "$adddir"; reason=$ATTEMPT_REASON
+    run_checked "$w" claude "$timeout" "" "$allow" "$adddir"; reason=$ATTEMPT_REASON
   fi
   case "$reason" in
     "") echo 0 > "$w/exit" ;;
@@ -198,8 +204,28 @@ cmd_exec() {
     stalled|thinking) echo 125 > "$w/exit" ;;
     denied) echo 126 > "$w/exit" ;;
     stopped) echo 130 > "$w/exit" ;;
+    check) echo 3 > "$w/exit" ;;
     *) [ "${ATTEMPT_CODE:-1}" -ne 0 ] && echo "$ATTEMPT_CODE" > "$w/exit" || echo 1 > "$w/exit" ;;
   esac
+}
+
+# One attempt, then the -c check: free models claim "done" without the task working.
+# Without check.sh this is just run_attempt. A failed check sets ATTEMPT_REASON=check.
+run_checked() {
+  local w=$1 rc
+  run_attempt "$@"
+  [ -f "$w/check.sh" ] || return 0
+  # An earlier attempt's verdict says nothing about this one.
+  if [ -n "$ATTEMPT_REASON" ]; then meta_set "$w" check_result ""; return 0; fi
+  rm -f "$w/active"   # the model is finished: do not hold its provider slot during a long check
+  timeout -k 10 "${FCC_CHECK_TIMEOUT:-600}" bash "$w/check.sh" < /dev/null > "$w/check.log" 2>&1
+  rc=$?
+  tail -n 200 "$w/check.log" > "$w/check.log.tmp" && mv -f "$w/check.log.tmp" "$w/check.log"
+  printf '%s check code=%s\n' "$(date +%T)" "$rc" >> "$w/attempts.log"
+  if [ "$rc" -eq 0 ]; then meta_set "$w" check_result pass
+  else meta_set "$w" check_result fail; ATTEMPT_REASON=check; fi
+  [ -f "$w/ctl.stop" ] && ATTEMPT_REASON=stopped   # stopped while checking: no retry, no takeover
+  return 0
 }
 
 # True when the final result of a review carries "VERDICT: CLEAN" (tool output is ignored).
@@ -488,7 +514,7 @@ PY
 
 # Handoff note for Claude: what the free worker already did, so it continues instead of restarting.
 handoff() {
-  python3 - "$1/fcc.json" "$2" "$1/inbox.sent" <<'PY' 2>/dev/null
+  python3 - "$1/fcc.json" "$2" "$1/inbox.sent" "$1/check.sh" "$1/check.log" <<'PY' 2>/dev/null
 import json, sys
 path, reason = sys.argv[1], sys.argv[2]
 touched, cmds, last = [], [], ""
@@ -519,6 +545,13 @@ print(f"HANDOFF: a free-model worker started this task and stopped ({reason}). C
 print("Files it changed (check them, keep what is correct): " + (", ".join(touched) if touched else "none"))
 if cmds: print("Last commands it ran: " + " | ".join(cmds[-5:]))
 if last: print("Its last note: " + last[:600])
+if reason == "check":
+    def lines(p):
+        try: return open(p, errors="replace").read().splitlines()
+        except OSError: return []
+    print("The check command failed: " + (lines(sys.argv[4]) or [""])[0])
+    print("Fix the task so the check passes. Last lines of its output:")
+    print("\n".join(lines(sys.argv[5])[-40:]))
 try:
     sent = [l.strip() for l in open(sys.argv[3], errors="replace") if l.strip()]
 except OSError:
@@ -705,6 +738,8 @@ state_of() {
   if [ "$code" = 125 ]; then echo stalled; return; fi
   if [ "$code" = 126 ]; then echo denied; return; fi
   if [ "$code" = 130 ]; then echo stopped; return; fi
+  # check_result too: a worker without -c may exit 3 for its own reasons.
+  if [ "$code" = 3 ] && [ "$(meta_get "$w" check_result)" = fail ]; then echo check-failed; return; fi
   if grep -q '^kind=' "$w/meta" 2>/dev/null; then
     [ "$code" = 0 ] && echo done || echo "failed($code)"; return
   fi
@@ -743,6 +778,11 @@ except Exception: print(raw[-2000:] or "(no output yet)")' "$w/out.json"
   if [ -f "$w/exit" ] && [[ "$role" == bughunter* ]]; then
     echo; echo "--- validated by gitguardex ---"
     fcc-bughunter verdict "$w/diff.patch" "$w/out.json" $( [ "$role" = bughunter-truncated ] && echo --truncated ) || true
+  fi
+  local checked; checked=$(meta_get "$w" check_result)
+  if [ -n "$checked" ]; then
+    echo; echo "--- check: $checked ---"
+    [ "$checked" != fail ] || tail -n 20 "$w/check.log" 2>/dev/null || true
   fi
 }
 
@@ -858,7 +898,9 @@ cmd_retry() {
   is_running "$w" && die "$(basename "$w") is still running (stop it first)"
   local m=""
   if [ "${1:-}" = -m ]; then m=${2:?model}; fi
-  cmd_run -n "$(meta_get "$w" name)-r" -d "$(meta_get "$w" dir)" -a "$(meta_get "$w" allow)" \
+  local check=""
+  [ -f "$w/check.sh" ] && check=$(cat "$w/check.sh")
+  cmd_run ${check:+-c "$check"} -n "$(meta_get "$w" name)-r" -d "$(meta_get "$w" dir)" -a "$(meta_get "$w" allow)" \
     -t "$(meta_get "$w" timeout)" -k "$(meta_get "$w" kind)" ${m:+-m "$m"} \
     "$(cat "$w/prompt.txt")"
 }
@@ -896,13 +938,13 @@ trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![
 
 # Mixed swarm from a task file. Every line is validated first, so a typo launches nothing.
 cmd_swarm() {
-  local OPTIND=1 file="" timeout=900 wait_flag=0 opt a args=()
+  local OPTIND=1 file="" timeout=900 wait_flag=0 check="" opt a args=()
   for a in "$@"; do [ "$a" = --wait ] && args+=(-w) || args+=("$a"); done   # long form
   set -- "${args[@]}"
-  while getopts "f:t:w" opt; do
-    case $opt in f) file=$OPTARG ;; t) timeout=$OPTARG ;; w) wait_flag=1 ;; *) die "bad option" ;; esac
+  while getopts "f:t:wc:" opt; do
+    case $opt in f) file=$OPTARG ;; t) timeout=$OPTARG ;; w) wait_flag=1 ;; c) check=$OPTARG ;; *) die "bad option" ;; esac
   done
-  [ -f "$file" ] || die "usage: fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait]"
+  [ -f "$file" ] || die "usage: fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait] [-c CMD]"
   local kinds=() names=() dirs=() access=() tasks=() line kind name d acc task n=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
@@ -925,6 +967,8 @@ cmd_swarm() {
   local i id extra failed=0 ids=() labels=()
   for i in "${!kinds[@]}"; do
     case "${kinds[$i]}" in free) extra=() ;; codex) extra=(-e codex) ;; claude) extra=(-m claude) ;; esac
+    # Read tasks change nothing, so there is nothing for the check to verify.
+    [ -n "$check" ] && [ "${access[$i]}" != read ] && extra+=(-c "$check")
     id=$("$0" run "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" "${tasks[$i]}") ||
       { echo "${kinds[$i]} ${names[$i]} FAILED-TO-START" >&2; failed=1; continue; }
     printf '%-6s %-20s %s\n' "${kinds[$i]}" "${names[$i]}" "$id"
@@ -970,5 +1014,5 @@ case "${1:-}" in
   clean) shift; cmd_clean "$@" ;;
   top) cmd_top ;;
   swarm) shift; cmd_swarm "$@" ;;
-  *) sed -n '2,29p' "$0"; exit 2 ;;
+  *) sed -n '2,33p' "$0"; exit 2 ;;
 esac
