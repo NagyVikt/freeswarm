@@ -14,16 +14,24 @@ fcc = os.environ.get("FCC_URL", "http://127.0.0.1:8082")
 env = {}
 for line in open(os.path.expanduser("~/.fcc/.env")):
     k, sep, v = line.partition("=")
+    v = v.strip()
     if sep and not line.startswith("#"):
-        env[k.strip()] = v.strip().strip("'\"")
+        if len(v) >= 2 and v[0] == v[-1] == '"':
+            v = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        env[k.strip()] = v
 existing = [d for d in json.loads(env.get("FCC_CUSTOM_PROVIDERS") or "[]")
             if d.get("display_name") == "FreeLLMAPI"]
 values = {"display_name": "FreeLLMAPI", "base_url": "http://127.0.0.1:3001/v1",
-          "api_keys": [m.group(1).strip()], "api_format": "openai_chat",
+          "api_format": "openai_chat",
           "model_ids": ["auto", "gpt-oss-120b", "qwen3.6-27b", "llama-3.3-70b",
                         "glm-5.3-flash", "qwen3.5-397b"]}
-mutation = ({"action": "update", "provider_id": existing[0]["provider_id"], "values": values}
-            if existing else {"action": "create", "values": values})
+# A new provider takes its key as {"revision": null, "entries": [...]}; an update keeps the
+# saved key (changing it needs the revision the Admin UI holds, so do that in /admin).
+if existing:
+    mutation = {"action": "update", "provider_id": existing[0]["provider_id"], "values": values}
+else:
+    values["api_keys"] = {"revision": None, "entries": [{"value": m.group(1).strip()}]}
+    mutation = {"action": "create", "values": values}
 req = urllib.request.Request(fcc + "/admin/api/config/apply",
                              data=json.dumps({"values": {}, "custom_provider": mutation}).encode(),
                              headers={"Content-Type": "application/json"})
