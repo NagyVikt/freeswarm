@@ -30,6 +30,10 @@ FCC swarm (free) · 4 running
 - **Automatic recovery**: a free worker that fails, stalls for 150 s, hits a denied tool or
   fakes tool calls is retried on another free model, then handed to a real Claude worker
   (`-F off` disables this).
+- **Verification check** (`-c CMD`, on `run` and `swarm`): the command runs in the task
+  directory after a worker reports success, and only exit 0 counts as done. A failure goes
+  through the same retry and Claude hand-off, with the check output passed along; if it
+  still fails, the worker ends as `check-failed`. With `swarm`, `read` tasks skip it.
 - **`fcc-diag --auto`**: probes every candidate model with a real tool-calling task, ranks
   them as ok, slow, limited or down, and rewrites FCC's `MODEL` and `MODEL_FALLBACKS` so
   healthy models are tried first. Workers round-robin over the healthy set.
@@ -72,6 +76,8 @@ other model and ranks them after the direct providers.
 ```bash
 fcc-worker run -n docs -d ~/proj -a read "Summarise how auth works in src/auth"
 fcc-worker run -n fix -d ~/proj-wt -a write -t 600 "Fix the failing test in tests/test_x.py"
+# done only when the test really passes
+fcc-worker run -n fix -d ~/proj-wt -a write -c "pytest -q tests/test_x.py" "Fix the failing test in tests/test_x.py"
 
 cat > tasks.txt <<'EOF'
 free   | footer  | ~/proj-wt | write | Add a report footer component in src/report/Footer.tsx
