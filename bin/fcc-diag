@@ -83,8 +83,37 @@ def env_values():
         for line in ENV.read_text().splitlines():
             k, sep, v = line.partition("=")
             if sep and not line.startswith("#"):
-                out[k.strip()] = v.strip().strip('"')
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                    if line.split("=", 1)[1].strip()[0] == '"':
+                        v = v.replace('\\"', '"').replace("\\\\", "\\")
+                out[k.strip()] = v
     return out
+
+
+def first_key(value):
+    """First API key: FCC >= 6.19 stores a JSON array, older a comma list."""
+    if isinstance(value, str) and value.strip().startswith("["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return ""
+    if isinstance(value, list):
+        first = value[0] if value else ""
+        return (first.get("value", "") if isinstance(first, dict) else str(first)).strip()
+    return (value or "").split(",")[0].strip()
+
+
+def fallback_models(value):
+    """MODEL_FALLBACKS as model refs: FCC >= 6.19 stores a JSON array, older a comma list."""
+    value = (value or "").strip()
+    if value.startswith("["):
+        try:
+            return [e["model"] if isinstance(e, dict) else e for e in json.loads(value)]
+        except ValueError:
+            return []
+    return [m.strip() for m in value.split(",") if m.strip()]
 
 
 def server_ok():
@@ -129,15 +158,13 @@ def probe(model):
     provider, _, upstream = model.partition("/")
     custom = custom_providers().get(provider)
     if custom:
-        keys = custom.get("api_keys") or []
-        first = keys[0] if keys else ""
-        key = (first.get("value", "") if isinstance(first, dict) else first).strip()
+        key = first_key(custom.get("api_keys") or [])
         url = custom["base_url"].rstrip("/") + "/chat/completions"
     elif provider not in PROVIDERS:
         return model, "skip", 0.0, "no direct probe"
     else:
         url, key_name = PROVIDERS[provider]
-        key = ENV_CACHE.get(key_name, "").split(",")[0].strip()
+        key = first_key(ENV_CACHE.get(key_name, ""))
     if not key:
         return model, "no-key", 0.0, provider
     tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
@@ -225,7 +252,7 @@ def main():
 
     env = env_values()
     ENV_CACHE.update(env)
-    chain = [env.get("MODEL", "")] + [m for m in env.get("MODEL_FALLBACKS", "").split(",") if m]
+    chain = [env.get("MODEL", "")] + fallback_models(env.get("MODEL_FALLBACKS"))
     keys = [k[:-8].lower() for k in env if k.endswith("_API_KEY")]
     conc = env.get("PROVIDER_MAX_CONCURRENCY", "2")
     print(f"  providers   {', '.join(keys) or '—'}   concurrency {conc}   read-timeout {env.get('HTTP_READ_TIMEOUT', '120')}s")

@@ -42,7 +42,7 @@ FCC swarm (free) · 4 running
 ## Install
 
 ```bash
-uv tool install free-claude-code        # FCC >= 6.19
+uv tool install free-claude-code        # FCC >= 6.19 (needs Python 3.14.10; uv >= 0.13)
 systemctl --user enable --now fcc-server   # or run fcc-server however you like
 git clone https://github.com/NagyVikt/freeswarm && cd freeswarm
 ./install.sh                            # links bin/* into ~/.local/bin
