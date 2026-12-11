@@ -42,6 +42,9 @@ FCC swarm (free) · 4 running
 - **Live views**: `fcc-worker top`, a Claude Code status-line HUD (`claude-fcc-hud`), and
   a tmux popup.
 - **Control**: `status`, `result`, `log`, `stop`, `takeover`, `msg`, `retry`, `clean`.
+  `fcc-worker help` prints a short cheatsheet.
+- **Keys in `fcc-worker top`**: `s` stop, `t` takeover, `r` retry on Claude, `m` message
+  (then pick a worker by its number or id prefix; empty cancels), `?` help, `q` quit.
 
 ## Install
 
