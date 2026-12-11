@@ -18,6 +18,8 @@ for line in open(os.path.expanduser("~/.fcc/.env")):
     if sep and not line.startswith("#"):
         if len(v) >= 2 and v[0] == v[-1] == '"':
             v = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        elif len(v) >= 2 and v[0] == v[-1] == "'":
+            v = v[1:-1]
         env[k.strip()] = v
 existing = [d for d in json.loads(env.get("FCC_CUSTOM_PROVIDERS") or "[]")
             if d.get("display_name") == "FreeLLMAPI"]
