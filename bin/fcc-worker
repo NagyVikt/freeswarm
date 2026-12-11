@@ -39,6 +39,13 @@
 #     or an explicit comma list.
 #     Example for edits: -a "Read,Glob,Grep,Edit,Write,Bash(npm test:*)"
 # -t  hard timeout in seconds (default 900).
+#
+# Load (environment):
+#   FCC_MAX_ACTIVE   free workers active at once, all providers and sessions together (default 6);
+#                    the rest wait as `queued`. Claude workers do not count.
+#   FCC_STALL        seconds without output before a free attempt is `stalled` (default 150)
+#   FCC_BACKOFF_MAX  extra seconds per attempt a silent worker may wait while its provider is
+#                    backing off from 429s (default 300, 0 = off)
 # Read-only shell commands a "read" worker may run (grep/find loops, git history, counts).
 READ_BASH="Bash(grep:*),Bash(rg:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(sort:*),Bash(uniq:*),Bash(cut:*),Bash(awk:*),Bash(sed -n:*),Bash(tree:*),Bash(stat:*),Bash(file:*),Bash(diff:*),Bash(jq:*),Bash(for:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*),Bash(git grep:*),Bash(git blame:*),Bash(git ls-files:*)"
 # A review reads, queries git and syntax-checks. Left out because they can write or run commands:
@@ -250,6 +257,8 @@ json_user_msg() {
 # text, no tool call. The output keeps growing, so the mtime stall check alone never fires.
 # Kills the whole process group on timeout, or when out.json gets no new event for
 # FCC_STALL seconds (default 150) — a stuck free model is handed to Claude instead of waiting.
+# Silence while the provider is backing off from 429s is not the model's fault: a free attempt
+# then gets up to FCC_BACKOFF_MAX extra seconds (default 300) before it counts as stalled.
 run_attempt() {
   local w=$1 lane=$2 timeout=$3 model=$4 allow=$5 adddir=$6
   local stall=${FCC_STALL:-150} preamble
@@ -326,14 +335,29 @@ $task" < /dev/null > "$w/out.json" 2>> "$w/stderr.log" &
   local think_stall=${FCC_THINK_STALL:-180} progress=$start off=0 size hit think think_at=0
   [[ "$think_stall" =~ ^[0-9]+$ ]] || think_stall=180
   { [ "$lane" = fcc ] && [ "$codex" = 0 ]; } || think_stall=0   # codex --json has no thinking deltas
+  local backoff_max=${FCC_BACKOFF_MAX:-300} backoff_used=0 backoff_logged=0 backoff_at=0 prov prev
+  [[ "$backoff_max" =~ ^[0-9]+$ ]] || backoff_max=300
+  prov=$(meta_get "$w" model); prov=${prov%%/*}
+  now=$start
   ATTEMPT_REASON=""; ATTEMPT_CODE=0
   while kill -0 "$child" 2>/dev/null; do
     sleep 2
-    now=$(date +%s); last=$(stat -c %Y "$w/out.json" 2>/dev/null || echo "$now")
+    prev=$now; now=$(date +%s); last=$(stat -c %Y "$w/out.json" 2>/dev/null || echo "$now")
+    # After a backoff the stall window restarts: a provider that just recovered gets a full FCC_STALL.
+    [ "$backoff_at" -gt "$last" ] && last=$backoff_at
     if [ -f "$w/ctl.stop" ]; then ATTEMPT_REASON=stopped
     elif [ -f "$w/ctl.takeover" ] && [ "$lane" = fcc ]; then ATTEMPT_REASON=manual; rm -f "$w/ctl.takeover"
     elif [ $((now - start)) -ge "$timeout" ]; then ATTEMPT_REASON=timeout
-    elif [ $((now - last)) -ge "$stall" ]; then ATTEMPT_REASON=stalled
+    elif [ $((now - last)) -ge "$stall" ]; then
+      if [ "$lane" = fcc ] && [ "$backoff_used" -lt "$backoff_max" ] && provider_backing_off "$prov"; then
+        backoff_used=$((backoff_used + now - prev)); backoff_at=$now
+        progress=$now   # waiting out a 429 must not count toward the thinking limit either
+        if [ "$backoff_logged" = 0 ]; then
+          printf '%s backoff provider=%s extended\n' "$(date +%T)" "$prov" >> "$w/attempts.log"
+          backoff_logged=1
+        fi
+      else ATTEMPT_REASON=stalled
+      fi
     elif [ "$think_stall" -gt 0 ]; then
       # Progress = anything but reasoning: answer text, a tool call or its result, the final result.
       # Only whole new lines are scanned (no overlap, no half-written event).
@@ -662,17 +686,48 @@ print(" ".join(f"{k}={v}" for k, v in out.items()))
 PY
 }
 
-claim_slot() {  # per-provider slots; may switch to a model on a provider with room. 1 = stopped
-  local w=$1 max d m p cands c
+# True when FCC is backing off on provider $1: a request is between retries, only recovery
+# lines were seen for it, or it answered more 429s than OKs in fcc-serverstate's window.
+provider_backing_off() {
+  [ -n "$1" ] || return 1
+  python3 - "$1" <<'PY' 2>/dev/null
+import json, os, subprocess, sys, time
+path = os.path.expanduser("~/.fcc/serverstate.json")
+try:
+    if not os.path.exists(path) or time.time() - os.path.getmtime(path) > 5:
+        subprocess.run([os.path.expanduser("~/.local/bin/fcc-serverstate")], capture_output=True, timeout=2)
+except Exception:
+    pass
+try:
+    s = json.load(open(path))["providers"][sys.argv[1]]
+    backing_off = bool(s.get("retry")) or s.get("last") is None or s.get("429", 0) > s.get("ok", 0)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if backing_off else 1)
+PY
+}
+
+# Per-provider slots under a global cap (FCC_MAX_ACTIVE, default 6): the per-provider caps add
+# up to far more than the free tiers bear at once. May switch to a model on a provider with
+# room. 1 = stopped
+claim_slot() {
+  local w=$1 max total_max d m p cands c routed
   max=$(max_workers)
+  total_max=${FCC_MAX_ACTIVE:-6}
+  [[ "$total_max" =~ ^[1-9][0-9]*$ ]] || total_max=6
   while :; do
     [ -f "$w/ctl.stop" ] && { rm -f "$w/queued"; return 1; }
     [ -f "$w/ctl.takeover" ] && { rm -f "$w/queued"; return 0; }  # Claude does not need a slot
-    m=$(meta_get "$w" model)
-    if [ -z "$m" ]; then  # no routing info: use the server's own MODEL (its fallbacks still apply)
-      m=$(sed -n 's/^MODEL=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)
-      [ -n "$m" ] && meta_set "$w" model "$m"
-      rm -f "$w/queued"; touch "$w/active"; return 0
+    m=$(meta_get "$w" model); routed=1
+    # No routing info: use the server's own MODEL (its fallbacks still apply); only the global
+    # cap applies. "unrouted" survives queue retries, after meta model has been filled in.
+    if [ -z "$m" ] || [ "$(meta_get "$w" unrouted)" = 1 ]; then
+      if [ -z "$m" ]; then
+        m=$(sed -n 's/^MODEL=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)
+        [ -n "$m" ] && meta_set "$w" model "$m"
+        meta_set "$w" unrouted 1
+      fi
+      routed=0
     fi
     if [ "$(meta_get "$w" pinned)" = 1 ]; then cands=$m; else cands="$m $(candidates "$m")"; fi
     local caps; caps=$(provider_caps)
@@ -681,11 +736,15 @@ claim_slot() {  # per-provider slots; may switch to a model on a provider with r
       flock -w 10 9 || exit 1
       declare -A used=() cap=()
       for kv in $caps; do cap[${kv%%=*}]=${kv#*=}; done
+      total=0
       for d in "$ROOT"/*/; do
         d=${d%/}
         [ -f "$d/active" ] && is_running "$d" || continue
-        p=$(meta_get "$d" model); p=${p%%/*}; used[$p]=$(( ${used[$p]:-0} + 1 ))
+        total=$((total + 1))
+        p=$(meta_get "$d" model); p=${p%%/*}; [ -n "$p" ] && used[$p]=$(( ${used[$p]:-0} + 1 ))
       done
+      [ "$total" -lt "$total_max" ] || exit 1
+      [ "$routed" = 1 ] || { touch "$w/active"; echo "$m"; exit 0; }
       for c in $cands; do
         p=${c%%/*}
         if [ "${used[$p]:-0}" -lt "${cap[$p]:-$max}" ]; then touch "$w/active"; echo "$c"; exit 0; fi
@@ -759,12 +818,17 @@ model_short() {
   [ -n "$m" ] && printf ' [%s]' "${m##*/}"
 }
 
+# Alive but still waiting for a slot. state_of keeps saying "running" (swarm -w relies on it).
+is_queued() { [ -f "$1/queued" ] && [ ! -f "$1/active" ] && is_running "$1"; }
+
 cmd_status() {
-  local any=0
+  local any=0 st
   for w in "$ROOT"/*/; do
     [ -d "$w" ] || continue; any=1
     w=${w%/}
-    printf '%-34s %-11s%s %s\n' "$(basename "$w")" "$(state_of "$w")" "$(model_short "$w")" "$(head -c 70 "$w/prompt.txt" | tr '\n' ' ')"
+    st=$(state_of "$w")
+    is_queued "$w" && st=queued
+    printf '%-34s %-11s%s %s\n' "$(basename "$w")" "$st" "$(model_short "$w")" "$(head -c 70 "$w/prompt.txt" | tr '\n' ' ')"
   done
   [ $any = 1 ] || echo "no workers"
 }
@@ -1041,14 +1105,15 @@ cmd_top() {  # live view of ALL workers (every session); q or Ctrl-C to quit
   trap 'exit 0' INT TERM HUP
   top_quiet
   while :; do
-    local w out frame key rc ids=()
+    local w out frame key rc ids=() queued=0
     for w in "$ROOT"/*/; do
       w=${w%/}
       is_running "$w" && ids+=("${w##*/}")
+      is_queued "$w" && queued=$((queued + 1))
     done
     out=$(echo '{"session_id":"*"}' | FCC_HUD_ALL=1 COLUMNS=$(tput cols 2>/dev/null || echo 100) "$HOME/.local/bin/claude-fcc-hud")
     frame=$(
-      printf '%s\n' "$(t Fut Running): ${#ids[@]} worker$( [ "$(ui_lang)" = en ] && [ ${#ids[@]} != 1 ] && echo s)"
+      printf '%s\n' "$(t Fut Running): $(( ${#ids[@]} - queued )) worker$( [ "$(ui_lang)" = en ] && [ $(( ${#ids[@]} - queued )) != 1 ] && echo s)$( [ "$queued" -gt 0 ] && echo " · $(t 'sorban vár' queued): $queued")"
       printf '%s\n\n' "${out:-$(t "nincs futó worker" "no running workers")}"
       [ ${#ids[@]} = 0 ] || { top_list "${ids[@]}"; echo; }
       printf '\033[2m%s · %s\033[0m' "$(date +%T)" \
