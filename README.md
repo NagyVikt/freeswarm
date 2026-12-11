@@ -3,12 +3,23 @@
 Run a swarm of headless coding agents on **free LLMs**, with a live HUD, automatic model
 health routing, and a hand-off to a real Claude worker when a free model fails.
 
-freeswarm is a thin orchestration layer on top of
-[Free Claude Code](https://github.com/Alishahryar1/free-claude-code) (FCC, a local
-Anthropic-compatible proxy to free providers) and, optionally,
-[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) (a router over dozens of free
-tiers). Claude Code or Codex CLI do the actual work; freeswarm starts them, watches them,
-and recovers them.
+freeswarm is a thin orchestration layer on top of two open-source projects:
+[Free Claude Code](https://github.com/Alishahryar1/free-claude-code) (FCC) and
+[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi). Claude Code or Codex CLI do the
+actual work; freeswarm starts them, watches them, and recovers them.
+
+## Built on
+
+| Project | Role in freeswarm |
+|---|---|
+| [Free Claude Code](https://github.com/Alishahryar1/free-claude-code) | Local Anthropic-compatible proxy on `127.0.0.1:8082`. Every worker talks to it; it holds `MODEL` / `MODEL_FALLBACKS`, which `fcc-diag --auto` rewrites. |
+| [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) by [@tashfeenahmed](https://github.com/tashfeenahmed) | Router over dozens of free tiers on `127.0.0.1:3001`, registered in FCC as the custom provider `FreeLLMAPI`. It adds models that need no key, failover across its own providers, and a pool for any extra keys (Groq, Gemini, Mistral, …). `fcc-diag` probes its models and ranks them by real task results, like the direct providers. |
+
+```
+worker (Claude Code / Codex CLI)
+   └─► FCC :8082 ──► NVIDIA NIM · OpenRouter · Cerebras        (direct providers)
+                └──► FreeLLMAPI :3001 ──► Groq · Gemini · OVH · Kilo · …   (free-tier router)
+```
 
 ```
 FCC swarm (free) · 4 running
@@ -63,15 +74,22 @@ git clone https://github.com/NagyVikt/freeswarm && cd freeswarm
 Put provider keys in `~/.fcc/.env` (for example `NVIDIA_NIM_API_KEY`,
 `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`), then run `fcc-diag --auto`.
 
-### Optional: FreeLLMAPI as an extra free pool
+### FreeLLMAPI: the extra free pool
 
 ```bash
 extras/freellmapi/setup.sh          # clone, build, import FCC's keys, systemd user service on :3001
 extras/freellmapi/register-fcc.sh   # add it to FCC as a custom provider + re-route
 ```
 
-FreeLLMAPI also serves several models that need no key. `fcc-diag` probes them like any
-other model and ranks them after the direct providers.
+`setup.sh` imports the provider keys already in `~/.fcc/.env` (NVIDIA, OpenRouter, Cerebras,
+Groq, Mistral). More free keys widen the pool: add them on the dashboard's Keys page
+(`http://127.0.0.1:3001`, login in `~/.freellmapi/.env`). FreeLLMAPI also serves several models
+that need no key.
+
+`fcc-diag` probes FreeLLMAPI's models like any other model. A model with fewer than 10 real
+tasks is capped at a neutral score, so proven direct models stay ahead until it earns its place.
+Pinned models (`custom_…/gpt-oss-120b`) go through one upstream and can hit its 429s;
+`custom_…/auto` lets FreeLLMAPI fail over across all of them.
 
 ### Optional: status line and tmux
 
