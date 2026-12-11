@@ -335,7 +335,7 @@ $task" < /dev/null > "$w/out.json" 2>> "$w/stderr.log" &
   local think_stall=${FCC_THINK_STALL:-180} progress=$start off=0 size hit think think_at=0
   [[ "$think_stall" =~ ^[0-9]+$ ]] || think_stall=180
   { [ "$lane" = fcc ] && [ "$codex" = 0 ]; } || think_stall=0   # codex --json has no thinking deltas
-  local backoff_max=${FCC_BACKOFF_MAX:-300} backoff_used=0 backoff_logged=0 prov prev
+  local backoff_max=${FCC_BACKOFF_MAX:-300} backoff_used=0 backoff_logged=0 backoff_at=0 prov prev
   [[ "$backoff_max" =~ ^[0-9]+$ ]] || backoff_max=300
   prov=$(meta_get "$w" model); prov=${prov%%/*}
   now=$start
@@ -343,12 +343,14 @@ $task" < /dev/null > "$w/out.json" 2>> "$w/stderr.log" &
   while kill -0 "$child" 2>/dev/null; do
     sleep 2
     prev=$now; now=$(date +%s); last=$(stat -c %Y "$w/out.json" 2>/dev/null || echo "$now")
+    # After a backoff the stall window restarts: a provider that just recovered gets a full FCC_STALL.
+    [ "$backoff_at" -gt "$last" ] && last=$backoff_at
     if [ -f "$w/ctl.stop" ]; then ATTEMPT_REASON=stopped
     elif [ -f "$w/ctl.takeover" ] && [ "$lane" = fcc ]; then ATTEMPT_REASON=manual; rm -f "$w/ctl.takeover"
     elif [ $((now - start)) -ge "$timeout" ]; then ATTEMPT_REASON=timeout
     elif [ $((now - last)) -ge "$stall" ]; then
       if [ "$lane" = fcc ] && [ "$backoff_used" -lt "$backoff_max" ] && provider_backing_off "$prov"; then
-        backoff_used=$((backoff_used + now - prev))
+        backoff_used=$((backoff_used + now - prev)); backoff_at=$now
         progress=$now   # waiting out a 429 must not count toward the thinking limit either
         if [ "$backoff_logged" = 0 ]; then
           printf '%s backoff provider=%s extended\n' "$(date +%T)" "$prov" >> "$w/attempts.log"
@@ -717,10 +719,15 @@ claim_slot() {
     [ -f "$w/ctl.stop" ] && { rm -f "$w/queued"; return 1; }
     [ -f "$w/ctl.takeover" ] && { rm -f "$w/queued"; return 0; }  # Claude does not need a slot
     m=$(meta_get "$w" model); routed=1
-    if [ -z "$m" ]; then  # no routing info: use the server's own MODEL (its fallbacks still apply)
-      m=$(sed -n 's/^MODEL=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)
-      [ -n "$m" ] && meta_set "$w" model "$m"
-      routed=0   # only the global cap applies
+    # No routing info: use the server's own MODEL (its fallbacks still apply); only the global
+    # cap applies. "unrouted" survives queue retries, after meta model has been filled in.
+    if [ -z "$m" ] || [ "$(meta_get "$w" unrouted)" = 1 ]; then
+      if [ -z "$m" ]; then
+        m=$(sed -n 's/^MODEL=//p' "$HOME/.fcc/.env" 2>/dev/null | tail -1)
+        [ -n "$m" ] && meta_set "$w" model "$m"
+        meta_set "$w" unrouted 1
+      fi
+      routed=0
     fi
     if [ "$(meta_get "$w" pinned)" = 1 ]; then cands=$m; else cands="$m $(candidates "$m")"; fi
     local caps; caps=$(provider_caps)
