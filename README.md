@@ -30,6 +30,11 @@ FCC swarm (free) · 4 running
 - **Automatic recovery**: a free worker that fails, stalls for 150 s, hits a denied tool or
   fakes tool calls is retried on another free model, then handed to a real Claude worker
   (`-F off` disables this).
+- **Load limits**: at most `FCC_MAX_ACTIVE` (default 6) free workers are active at once across
+  all providers and sessions, on top of the per-provider slots; the rest show as `queued`.
+  Claude workers do not count. A worker that is silent because its provider is backing off
+  from 429s is not treated as stalled right away: it gets up to `FCC_BACKOFF_MAX` (default
+  300, `0` = off) extra seconds per attempt, noted in its `attempts.log`.
 - **Verification check** (`-c CMD`, on `run` and `swarm`): the command runs in the task
   directory after a worker reports success, and only exit 0 counts as done. A failure goes
   through the same retry and Claude hand-off, with the check output passed along; if it
