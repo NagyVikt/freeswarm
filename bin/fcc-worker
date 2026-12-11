@@ -867,7 +867,7 @@ cmd_review() {
   if [ "$role" = auto ]; then   # BugHunter when gitguardex is installed, else the classic review
     if [ -n "$focus$extra" ]; then role=classic   # -f/-x are classic-review options: honour them
     elif command -v fcc-bughunter >/dev/null && fcc-bughunter which >/dev/null 2>&1; then role=bughunter
-    else role=classic; echo "fcc-worker: gitguardex not found (npm i -g @imdeadpool/guardex) — classic review" >&2; fi
+    else role=classic; echo "fcc-worker: gitguardex not found (npm i -g gitguardex) — classic review" >&2; fi
   fi
   case "$role" in
     bughunter)
