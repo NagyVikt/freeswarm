@@ -97,6 +97,26 @@ Pinned models (`custom_…/gpt-oss-120b`) go through one upstream and can hit it
   existing status line input through `claude-fcc-hud`.
 - tmux: `source-file /path/to/freeswarm/extras/tmux/freeswarm.tmux.conf`
 
+### Codex: session HUD
+
+Run `fcc-worker hud --open` inside Codex in tmux. It prints a detached window ID
+and name; repeat to find the same window. Select it with `tmux select-window -t @ID`
+(substitute the printed ID). Ctrl-C in that window closes the monitor, not the workers.
+Outside tmux use `fcc-worker hud --watch`, or just `fcc-worker hud` for one snapshot
+(empty when idle). The renderer is shared with Claude Code, not the all-session `top`.
+Scope is the first nonempty value of `FCC_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
+or `CODEX_THREAD_ID`. If none exists, export a unique `FCC_SESSION_ID` before
+starting both the monitor and workers.
+
+For free-only batches use `fcc-worker swarm -F off -f tasks.txt`: this rejects
+paid `claude` rows before launch and disables automatic paid fallback.
+To install the optional Codex skill from this checkout (without replacing an existing skill):
+
+```bash
+mkdir -p ~/.agents/skills
+ln -sT "$PWD/skills/free-swarm" ~/.agents/skills/free-swarm
+```
+
 ## Examples
 
 ```bash
