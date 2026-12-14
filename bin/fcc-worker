@@ -63,9 +63,15 @@ mkdir -p "$ROOT"
 
 die() { printf 'fcc-worker: %s\n' "$*" >&2; exit 2; }
 
-session_id() { printf '%s' "${FCC_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}}"; }
+session_id() {
+  local id="${FCC_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}}"
+  [[ ! "$id" =~ [[:cntrl:]] ]] || die "invalid session ID"
+  printf '%s' "$id"
+}
 
 cmd_run() {
+  local scope
+  scope=$(session_id) || return 2
   local OPTIND=1 dir="" allow="Read,Glob,Grep" timeout=900 name="w" model_override=""
   local takeover=on kind=task adddir="" engine=claude prompt_file="" diff_file="" role="" check=""
   while getopts "d:a:t:n:m:F:k:x:e:c:P:D:R:" opt; do
@@ -135,7 +141,7 @@ PY
   fi
 
   printf 'dir=%s\nallow=%s\ntimeout=%s\nstarted=%s\nsession=%s\nname=%s\nmodel=%s\n' "$dir" "$allow" "$timeout" \
-    "$(date +%s)" "$(session_id)" "$name" "$model" > "$w/meta"
+    "$(date +%s)" "$scope" "$name" "$model" > "$w/meta"
   [ -n "$model_override" ] && [ "$model_override" != claude ] && echo "pinned=1" >> "$w/meta"
   printf 'takeover=%s\nkind=%s\nadddir=%s\nengine=%s\n' "$takeover" "$kind" "$adddir" "$engine" >> "$w/meta"
   [ -n "$role" ] && meta_set "$w" role "$role"
@@ -1105,7 +1111,7 @@ top_action() {  # s|t|m|r [running ID...]
 cmd_hud() {
   local scope worker renderer target name window payload out
   [[ $# -le 1 ]] || die "usage: fcc-worker hud [--watch|--open]"
-  scope=$(session_id)
+  scope=$(session_id) || return 2
   [[ -n "$scope" ]] || die "no session: set FCC_SESSION_ID or run inside Codex or Claude Code"
   worker=$(realpath "$0")
   renderer="$(dirname "$worker")/claude-fcc-hud"
