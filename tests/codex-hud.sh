@@ -14,10 +14,51 @@ out=$(FCC_HUD_ALL=1 bin/fcc-worker hud)
 [[ "$out" == *thread-one* && "$out" != *thread-two* ]]
 out=$(CLAUDE_CODE_SESSION_ID=thread-two bin/fcc-worker hud)
 [[ "$out" == *thread-two* && "$out" != *thread-one* ]]
+out=$(FCC_SESSION_ID=thread-one CLAUDE_CODE_SESSION_ID=thread-two bin/fcc-worker hud)
+[[ "$out" == *thread-one* && "$out" != *thread-two* ]]
 touch "$FCC_WORKER_DIR/thread-one/exit"
 [[ -z "$(FCC_HUD_FORCE_ALIVE=1 bin/fcc-worker hud)" ]]
 if env -u CODEX_THREAD_ID bin/fcc-worker hud 2>/dev/null; then exit 1; fi
-echo "claude | paid | $PWD | read | example" > "$FCC_WORKER_DIR/tasks"
+if bin/fcc-worker hud --open --watch 2>/dev/null; then exit 1; fi
+
+# Exercise real registration, without ever starting a provider or health probe.
+export PATH="$FCC_WORKER_DIR:$PATH" FCC_DIAG_CACHE="$FCC_WORKER_DIR/cache"
+echo '{}' > "$FCC_DIAG_CACHE"
+for cmd in setsid systemctl systemd-run; do ln -s /bin/true "$FCC_WORKER_DIR/$cmd"; done
+echo "free | first | $PWD | read | example" > "$FCC_WORKER_DIR/tasks"
+echo "claude | paid | $PWD | read | example" >> "$FCC_WORKER_DIR/tasks"
 if bin/fcc-worker swarm -F off -f "$FCC_WORKER_DIR/tasks" 2>"$FCC_WORKER_DIR/error"; then exit 1; fi
 grep -q 'claude is not allowed' "$FCC_WORKER_DIR/error"
+if bin/fcc-worker swarm -f "$FCC_WORKER_DIR/tasks" extra -F off 2>/dev/null; then exit 1; fi
+! compgen -G "$FCC_WORKER_DIR/*-first-*" >/dev/null || exit 1
+echo "free | second | $PWD | read | example" > "$FCC_WORKER_DIR/tasks"
+bin/fcc-worker swarm -F off -f "$FCC_WORKER_DIR/tasks"
+grep -qx 'takeover=off' "$FCC_WORKER_DIR"/*-second-*/meta
+grep -qx 'session=thread-one' "$FCC_WORKER_DIR"/*-second-*/meta
+bin/fcc-worker run -n default -d "$PWD" example
+grep -qx 'takeover=on' "$FCC_WORKER_DIR"/*-default-*/meta
+
+if command -v tmux >/dev/null; then
+  socket="$FCC_WORKER_DIR/tmux.sock"
+  trap 'tmux -S "$socket" kill-server 2>/dev/null || :; rm -rf -- "$FCC_WORKER_DIR"' EXIT
+  TMUX_PANE=$(tmux -S "$socket" -f /dev/null new-session -dP -F '#{pane_id}' 'sleep 20')
+  export TMUX_PANE TMUX="$socket,1,0" FCC_SESSION_ID=thread-two
+  bin/fcc-worker hud --open >"$FCC_WORKER_DIR/a" & a=$!
+  bin/fcc-worker hud --open >"$FCC_WORKER_DIR/b" & b=$!
+  wait "$a"; wait "$b"
+  cmp "$FCC_WORKER_DIR/a" "$FCC_WORKER_DIR/b"
+  read -r window name < "$FCC_WORKER_DIR/a"
+  for _ in {1..30}; do
+    out=$(tmux capture-pane -pt "$window")
+    [[ "$out" == *thread-two* ]] && break
+    sleep .1
+  done
+  [[ "$out" == *thread-two* && "$out" != *thread-one* ]]
+  tmux send-keys -t "$window" C-c
+  for _ in {1..30}; do
+    if ! tmux list-windows -F '#{window_id}' | grep -Fxq "$window"; then break; fi
+    sleep .1
+  done
+  [[ $(tmux list-windows -F '#{window_id}' | wc -l) == 1 ]]
+fi
 echo 'Session HUD and free-only checks passed'
