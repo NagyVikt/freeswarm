@@ -10,7 +10,8 @@
 #                                # -c CMD: check run in DIR (bash, FCC_CHECK_TIMEOUT s, default 600) after
 #                                # an attempt reports success; non-zero = failed attempt → retry, Claude
 #                                # takeover (not with -F off). Still failing at the end: check-failed (exit 3)
-#   fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait] [-c CMD]
+#   fcc-worker swarm -f FILE [-F off] [-t SECONDS] [-w|--wait] [-c CMD]
+#   fcc-worker hud [--watch|--open] # current Codex or Claude session only
 #                                # mixed swarm, one task per line: KIND | NAME | DIR | ACCESS | TASK
 #                                # KIND free|codex|claude, ACCESS read|write|tool list, TASK text or @file
 #                                # (all lines are checked before any worker starts; prints KIND NAME ID)
@@ -61,6 +62,8 @@ ROOT="${FCC_WORKER_DIR:-$HOME/.fcc/workers}"
 mkdir -p "$ROOT"
 
 die() { printf 'fcc-worker: %s\n' "$*" >&2; exit 2; }
+
+session_id() { printf '%s' "${FCC_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}}"; }
 
 cmd_run() {
   local OPTIND=1 dir="" allow="Read,Glob,Grep" timeout=900 name="w" model_override=""
@@ -132,7 +135,7 @@ PY
   fi
 
   printf 'dir=%s\nallow=%s\ntimeout=%s\nstarted=%s\nsession=%s\nname=%s\nmodel=%s\n' "$dir" "$allow" "$timeout" \
-    "$(date +%s)" "${CLAUDE_CODE_SESSION_ID:-}" "$name" "$model" > "$w/meta"
+    "$(date +%s)" "$(session_id)" "$name" "$model" > "$w/meta"
   [ -n "$model_override" ] && [ "$model_override" != claude ] && echo "pinned=1" >> "$w/meta"
   printf 'takeover=%s\nkind=%s\nadddir=%s\nengine=%s\n' "$takeover" "$kind" "$adddir" "$engine" >> "$w/meta"
   [ -n "$role" ] && meta_set "$w" role "$role"
@@ -990,10 +993,11 @@ cmd_help() {  # short cheatsheet; the long version is the comment at the top of 
   printf '%s\n' "$(t "Indítás:" "Start:")"
   printf '  %s\n' \
     "fcc-worker run -n NAME -d DIR -a read|write [-c CMD] \"$(t feladat task)\"" \
-    "fcc-worker swarm -f tasks.txt [-w]     # KIND | NAME | DIR | ACCESS | TASK" \
+    "fcc-worker swarm -f tasks.txt [-F off] [-w]     # KIND | NAME | DIR | ACCESS | TASK" \
     "fcc-worker review -d DIR [-b BASE]"
   printf '\n%s\n' "$(t "Vezérlés (fcc-worker …):" "Control (fcc-worker …):")"
   help_row 'top' "$(t "minden worker élőben (tmux: prefix + F)" "live view of every worker (tmux: prefix + F)")"
+  help_row 'hud [--watch|--open]' "$(t "saját munkamenet (élőben vagy tmux ablakban)" "this session only (live or in a tmux window)")"
   help_row 'status' "$(t "mi fut, mi készült el, mi hibázott" "what runs, what finished, what failed")"
   help_row 'result <id>' "$(t "egy worker válasza" "a worker's answer")"
   help_row 'msg <id|all> "text"' "$(t "üzenet egy futó workernek" "message a running worker")"
@@ -1098,6 +1102,42 @@ top_action() {  # s|t|m|r [running ID...]
   printf '\033[H\033[2J'
 }
 
+cmd_hud() {
+  local scope worker renderer target name window payload out
+  scope=$(session_id)
+  [[ -n "$scope" ]] || die "no session: set FCC_SESSION_ID or run inside Codex or Claude Code"
+  worker=$(realpath "$0")
+  renderer="$(dirname "$worker")/claude-fcc-hud"
+  unset FCC_HUD_ALL FCC_HUD_FORCE_ALIVE
+  case "${1:-}" in
+    --open)
+      [[ -n "${TMUX_PANE:-}" && -n "${TMUX:-}" ]] || die "not in tmux; use fcc-worker hud --watch"
+      target=$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}')
+      [[ -n "$target" ]] || die "cannot locate this tmux session"
+      name="FCC-$(printf '%s' "$scope" | sha256sum | cut -c1-12)"
+      window=$(tmux list-windows -t "$target" -F '#{window_id} #{window_name}' | awk -v n="$name" '$2==n {print $1; exit}')
+      if [[ -z "$window" ]]; then
+        window=$(tmux new-window -d -P -F '#{window_id}' -t "$target:" -n "$name" \
+          -e "FCC_SESSION_ID=$scope" -e "FCC_WORKER_DIR=$ROOT" -e "FCC_LANG=${FCC_LANG:-}" \
+          "$worker" hud --watch)
+      fi
+      printf '%s %s\n' "$window" "$name"
+      return ;;
+    ''|--watch) ;;
+    *) die "usage: fcc-worker hud [--watch|--open]" ;;
+  esac
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"session_id":sys.argv[1]}))' "$scope")
+  while :; do
+    out=$(COLUMNS=$(tput cols 2>/dev/null || echo 100) "$renderer" <<< "$payload")
+    if [[ "${1:-}" != --watch ]]; then
+      [[ -z "$out" ]] || printf '%s\n' "$out"
+      return 0
+    fi
+    printf '\033[H\033[2J%s\n' "${out:-$(t 'Free Swarm · várakozás workerekre' 'Free Swarm · waiting for workers')}"
+    sleep 1
+  done
+}
+
 cmd_top() {  # live view of ALL workers (every session); q or Ctrl-C to quit
   TOP_STTY=""
   [ -t 0 ] && TOP_STTY=$(stty -g 2>/dev/null || true)
@@ -1140,13 +1180,14 @@ trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![
 
 # Mixed swarm from a task file. Every line is validated first, so a typo launches nothing.
 cmd_swarm() {
-  local OPTIND=1 file="" timeout=900 wait_flag=0 check="" opt a args=()
+  local OPTIND=1 file="" timeout=900 wait_flag=0 check="" opt a args=() takeover=on
   for a in "$@"; do [ "$a" = --wait ] && args+=(-w) || args+=("$a"); done   # long form
   set -- "${args[@]}"
-  while getopts "f:t:wc:" opt; do
-    case $opt in f) file=$OPTARG ;; t) timeout=$OPTARG ;; w) wait_flag=1 ;; c) check=$OPTARG ;; *) die "bad option" ;; esac
+  while getopts "f:t:wc:F:" opt; do
+    case $opt in f) file=$OPTARG ;; t) timeout=$OPTARG ;; w) wait_flag=1 ;; c) check=$OPTARG ;; F) takeover=$OPTARG ;; *) die "bad option" ;; esac
   done
-  [ -f "$file" ] || die "usage: fcc-worker swarm -f FILE [-t SECONDS] [-w|--wait] [-c CMD]"
+  [[ "$takeover" == on || "$takeover" == off ]] || die "-F must be on or off"
+  [ -f "$file" ] || die "usage: fcc-worker swarm -f FILE [-F off] [-t SECONDS] [-w|--wait] [-c CMD]"
   local kinds=() names=() dirs=() access=() tasks=() line kind name d acc task n=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
@@ -1154,6 +1195,7 @@ cmd_swarm() {
     IFS='|' read -r kind name d acc task <<< "$line"
     kind=$(trim "$kind"); name=$(trim "$name"); d=$(trim "$d"); acc=$(trim "$acc"); task=$(trim "$task")
     case "$kind" in free|codex|claude) ;; *) die "line $n: KIND must be free, codex or claude" ;; esac
+    [[ "$takeover" == off && "$kind" == claude ]] && die "line $n: claude is not allowed with -F off"
     [ -n "$name" ] || die "line $n: missing NAME"
     d="${d/#\~/$HOME}"; [ -d "$d" ] || die "line $n: no such directory: $d"
     [ -n "$acc" ] || acc=read
@@ -1171,7 +1213,7 @@ cmd_swarm() {
     case "${kinds[$i]}" in free) extra=() ;; codex) extra=(-e codex) ;; claude) extra=(-m claude) ;; esac
     # Read tasks change nothing, so there is nothing for the check to verify.
     [ -n "$check" ] && [ "${access[$i]}" != read ] && extra+=(-c "$check")
-    id=$("$0" run "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" "${tasks[$i]}") ||
+    id=$("$0" run -F "$takeover" "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" "${tasks[$i]}") ||
       { echo "${kinds[$i]} ${names[$i]} FAILED-TO-START" >&2; failed=1; continue; }
     printf '%-6s %-20s %s\n' "${kinds[$i]}" "${names[$i]}" "$id"
     ids+=("$id"); labels+=("${kinds[$i]} ${names[$i]}")
@@ -1215,6 +1257,7 @@ case "${1:-}" in
   retry) shift; cmd_retry "$@" ;;
   clean) shift; cmd_clean "$@" ;;
   top) cmd_top ;;
+  hud) shift; cmd_hud "$@" ;;
   swarm) shift; cmd_swarm "$@" ;;
   ""|help|-h|--help) cmd_help ;;
   *) printf 'fcc-worker: unknown command: %s\n\n' "$1" >&2; cmd_help >&2; exit 2 ;;
