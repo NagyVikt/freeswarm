@@ -14,7 +14,7 @@ unavailable, report the missing prerequisite. Never substitute a paid worker.
    variable is also inherited, export FCC_SESSION_ID="$CODEX_THREAD_ID" for both.
 2. For a HUD-only request stop here. For a swarm split independent tasks. Only send
    content authorized for external providers; exclude secrets and private data.
-   Prefer `fcc-worker run -F off -n NAME -d DIR -a Read,Glob,Grep 'task'` for reads.
+   Prefer `fcc-worker run -F off -n NAME -d DIR -a Read,Glob,Grep -- 'task'` for reads.
    For batches use `fcc-worker swarm -F off -f FILE` with rows
    `free | NAME | DIR | Read,Glob,Grep | TASK`. Give authorized writes separate
    worktrees and disjoint claimed files. Never use a paid takeover or retry.

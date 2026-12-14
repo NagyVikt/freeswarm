@@ -1115,6 +1115,7 @@ cmd_hud() {
       [[ -n "${TMUX_PANE:-}" && -n "${TMUX:-}" ]] || die "not in tmux; use fcc-worker hud --watch"
       target=$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}')
       [[ -n "$target" ]] || die "cannot locate this tmux session"
+      ROOT=$(realpath "$ROOT")
       name="FCC-$(printf '%s\0%s' "$scope" "$ROOT" | sha256sum | cut -c1-12)"
       # Serialize lookup + creation; a similarly named user window is not a HUD.
       exec 9>"$ROOT/.$name.lock"

@@ -17,7 +17,8 @@ out=$(CLAUDE_CODE_SESSION_ID=thread-two bin/fcc-worker hud)
 out=$(FCC_SESSION_ID=thread-one CLAUDE_CODE_SESSION_ID=thread-two bin/fcc-worker hud)
 [[ "$out" == *thread-one* && "$out" != *thread-two* ]]
 touch "$FCC_WORKER_DIR/thread-one/exit"
-[[ -z "$(FCC_HUD_FORCE_ALIVE=1 bin/fcc-worker hud)" ]]
+out=$(FCC_HUD_FORCE_ALIVE=1 bin/fcc-worker hud)
+[[ -z "$out" ]]
 if env -u CODEX_THREAD_ID bin/fcc-worker hud 2>/dev/null; then exit 1; fi
 if bin/fcc-worker hud --open --watch 2>/dev/null; then exit 1; fi
 
@@ -47,7 +48,7 @@ if command -v tmux >/dev/null; then
   trap 'tmux -S "$socket" kill-server 2>/dev/null || :; rm -rf -- "$FCC_WORKER_DIR"' EXIT
   TMUX_PANE=$(tmux -S "$socket" -f /dev/null new-session -dP -F '#{pane_id}' 'sleep 20')
   export TMUX_PANE TMUX="$socket,1,0" FCC_SESSION_ID=thread-two
-  bin/fcc-worker hud --open >"$FCC_WORKER_DIR/a" & a=$!
+  FCC_WORKER_DIR=$(realpath --relative-to="$PWD" "$FCC_WORKER_DIR") bin/fcc-worker hud --open >"$FCC_WORKER_DIR/a" & a=$!
   bin/fcc-worker hud --open >"$FCC_WORKER_DIR/b" & b=$!
   wait "$a"; wait "$b"
   cmp "$FCC_WORKER_DIR/a" "$FCC_WORKER_DIR/b"
