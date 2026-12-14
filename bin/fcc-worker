@@ -1221,7 +1221,7 @@ cmd_swarm() {
     case "${kinds[$i]}" in free) extra=() ;; codex) extra=(-e codex) ;; claude) extra=(-m claude) ;; esac
     # Read tasks change nothing, so there is nothing for the check to verify.
     [ -n "$check" ] && [ "${access[$i]}" != read ] && extra+=(-c "$check")
-    id=$("$0" run -F "$takeover" "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" "${tasks[$i]}") ||
+    id=$("$0" run -F "$takeover" "${extra[@]}" -n "${names[$i]}" -d "${dirs[$i]}" -a "${access[$i]}" -t "$timeout" -- "${tasks[$i]}") ||
       { echo "${kinds[$i]} ${names[$i]} FAILED-TO-START" >&2; failed=1; continue; }
     printf '%-6s %-20s %s\n' "${kinds[$i]}" "${names[$i]}" "$id"
     ids+=("$id"); labels+=("${kinds[$i]} ${names[$i]}")

@@ -31,12 +31,16 @@ if bin/fcc-worker swarm -F off -f "$FCC_WORKER_DIR/tasks" 2>"$FCC_WORKER_DIR/err
 grep -q 'claude is not allowed' "$FCC_WORKER_DIR/error"
 if bin/fcc-worker swarm -f "$FCC_WORKER_DIR/tasks" extra -F off 2>/dev/null; then exit 1; fi
 ! compgen -G "$FCC_WORKER_DIR/*-first-*" >/dev/null || exit 1
-echo "free | second | $PWD | read | example" > "$FCC_WORKER_DIR/tasks"
+echo "free | second | $PWD | read | -Fon" > "$FCC_WORKER_DIR/tasks"
 bin/fcc-worker swarm -F off -f "$FCC_WORKER_DIR/tasks"
+grep -qx -- '-Fon' "$FCC_WORKER_DIR"/*-second-*/prompt.txt
 grep -qx 'takeover=off' "$FCC_WORKER_DIR"/*-second-*/meta
 grep -qx 'session=thread-one' "$FCC_WORKER_DIR"/*-second-*/meta
-bin/fcc-worker run -n default -d "$PWD" example
+echo "free | default | $PWD | read | example" > "$FCC_WORKER_DIR/tasks"
+echo "claude | explicit | $PWD | read | example" >> "$FCC_WORKER_DIR/tasks"
+bin/fcc-worker swarm -f "$FCC_WORKER_DIR/tasks"
 grep -qx 'takeover=on' "$FCC_WORKER_DIR"/*-default-*/meta
+grep -qx 'model=claude' "$FCC_WORKER_DIR"/*-explicit-*/meta
 
 if command -v tmux >/dev/null; then
   socket="$FCC_WORKER_DIR/tmux.sock"
